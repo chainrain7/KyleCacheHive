@@ -4,6 +4,7 @@
 > - 第一轮（2026-11-20）：12 项正确性修复 + PreVote + ReadIndex
 > - 第二轮（2026-11-20）：RPC 收发超时 + 写路径 pipeline + no-op leader entry + applier 条件变量 + 快照阈值修正
 > - 第三轮（2026-11-27）：快照同步与 PreVote 故障转移的回归修复、**RPC 协议分帧**（两个方向）、每请求内存泄漏修复、`scripts/regress.sh` 集群回归 + `scripts/bench.sh` 性能测试
+> - 第四轮（2026-11-30，由工作流 backlog-improver 第一轮完成）：验收脚本 3 项修复——`readstate.py --same` 改按最后日志下标（snapIdx+nlogs）判一致性、快照点降级为信息打印（`5570145`）；`regress.sh` 的 t9 压测后等 10 秒确认线程排空再采样 RSS（`8e27f64`）；`regress.sh` 不带参数默认跑全部、输出出现失败标记时以非零退出码结束（`8dc0c71`）。提交在分支 `workflow/backlog-20261130`（未合并、未推送）
 >
 > 以下方向经代码分析已定位到具体位置，作为后续迭代路线。
 

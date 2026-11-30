@@ -51,11 +51,11 @@ client(clerk) ──Get/Put/Append──▶ KvServer(RPC) ──状态机──�
 以下各项都由 `scripts/regress.sh` 覆盖，在 Linux 上一条命令即可复现（判读标准见 [scripts/README.md](scripts/README.md)）：
 
 - **leader 故障转移**：压测进行中 `kill -9` leader，其余节点选出新 leader，写入最长中断 0.4~0.5 秒（约一个选举超时），零失败
-- **掉队节点通过快照追上**：`kill -9` leader → 故障转移后继续写入并触发快照 → 重启全集群，旧 leader 通过快照加后续日志追平。快照 2KB / 58KB / 207KB 三档均验证，三个节点的快照与日志完全一致
+- **掉队节点通过快照追上**：`kill -9` leader → 故障转移后继续写入并触发快照 → 重启全集群，旧 leader 通过快照加后续日志追平。快照 2KB / 58KB / 207KB 三档均验证，一致性按三个节点的最后日志下标（snapIdx+nlogs）判定（`SAME(lastIdx)=True`），快照点允许各节点差几条
 - **分区愈合**：`kill -STOP` 冻结 leader 期间触发快照，解冻后旧 leader 退位并在 1 秒内追平
 - **崩溃恢复**：`kill -9` 全集群 → 重启，已确认写入 10/10 完整恢复（单文件原子持久化 + leader no-op 条目间接提交历史日志）
 - **大值**：1KB / 64KB / 300KB 的值 put 后 get 一致
-- **内存**：15 秒 16 万次纯读，leader 常驻内存增长约 2MB（修复每个 RPC 泄漏请求、响应消息之前约 61MB）
+- **内存**：15 秒约 20 万次纯读（ops=202457），压测结束后等 10 秒（等 GetReadIndex 的每读每 follower 确认线程排空）再采样 leader 常驻内存：增长 +14468 KB（约 14MB，2026-11-30 全量回归实测；另 2 次实测最大 +17300 KB / 16.9MB。修复每个 RPC 泄漏请求、响应消息之前，压测刚结束的瞬时采样会读到 +123~487MB，那是确认线程堆积的瞬时高位，不是泄漏）
 - 500 轮顺序写读回归全过；压测零失败
 
 ## 快速开始
@@ -64,7 +64,7 @@ client(clerk) ──Get/Put/Append──▶ KvServer(RPC) ──状态机──�
 
 ```bash
 mkdir -p build && cd build && cmake .. && make -j$(nproc)   # 调试日志: cmake -DKVRAFT_DEBUG=ON ..
-cd .. && bash scripts/regress.sh                            # 集群回归测试（约 8~10 分钟）
+cd .. && bash scripts/regress.sh                            # 集群回归测试（约 8~10 分钟）；不带参数 = 默认跑全部，出现失败标记时以非零退出码结束
 bash scripts/bench.sh                                       # 性能测试
 
 # 手动跑一遍：把 bin 拷到原生 Linux 文件系统下的目录再执行
