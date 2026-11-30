@@ -10,9 +10,6 @@ void KvServer::DprintfKVDB() {
   }
   std::lock_guard<std::mutex> lg(m_mtx);
   DEFER {
-    // for (const auto &item: m_kvDB) {
-    //     DPrintf("[DBInfo ----]Key : %s, Value : %s", &item.first, &item.second);
-    // }
     m_skipList.display_list();
   };
 }
@@ -25,11 +22,6 @@ void KvServer::ExecuteAppendOpOnKVDB(Op op) {
 
   m_skipList.insert_set_element(op.Key, op.Value);
 
-  // if (m_kvDB.find(op.Key) != m_kvDB.end()) {
-  //     m_kvDB[op.Key] = m_kvDB[op.Key] + op.Value;
-  // } else {
-  //     m_kvDB.insert(std::make_pair(op.Key, op.Value));
-  // }
   m_lastRequestId[op.ClientId] = op.RequestId;
   m_mtx.unlock();
 
@@ -46,10 +38,6 @@ void KvServer::ExecuteGetOpOnKVDB(Op op, std::string *value, bool *exist) {
     *exist = true;
     // *value = m_skipList.se //value已经完成赋值了
   }
-  // if (m_kvDB.find(op.Key) != m_kvDB.end()) {
-  //     *exist = true;
-  //     *value = m_kvDB[op.Key];
-  // }
   m_lastRequestId[op.ClientId] = op.RequestId;
   m_mtx.unlock();
 
@@ -66,7 +54,6 @@ void KvServer::ExecuteGetOpOnKVDB(Op op, std::string *value, bool *exist) {
 void KvServer::ExecutePutOpOnKVDB(Op op) {
   m_mtx.lock();
   m_skipList.insert_set_element(op.Key, op.Value);
-  // m_kvDB[op.Key] = op.Value;
   m_lastRequestId[op.ClientId] = op.RequestId;
   m_mtx.unlock();
 
@@ -401,7 +388,6 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
   //////////////////////////////////
 
   // You may need initialization code here.
-  // m_kvDB; //kvdb初始化
   m_skipList;
   waitApplyCh;
   m_lastRequestId;

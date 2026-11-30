@@ -33,7 +33,6 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   // Your definitions here.
   std::string m_serializedKVData;  // todo ： 序列化后的kv数据，理论上可以不用，但是目前没有找到特别好的替代方法
   SkipList<std::string, std::string> m_skipList;
-  std::unordered_map<std::string, std::string> m_kvDB;
 
   // index(raft) -> chan  //？？？字段含义   waitApplyCh是一个map，键是int，值是Op类型的管道
   // 用 shared_ptr：同一 raftIndex 上可能有多个 RPC handler 等待，谁先超时谁先 erase，
@@ -114,7 +113,6 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   {
     ar &m_serializedKVData;
 
-    // ar & m_kvDB;
     ar &m_lastRequestId;
   }
 
