@@ -12,6 +12,7 @@ bash scripts/regress.sh t6 t4      # 只跑指定用例
 
 脚本会把 `bin/` 里的可执行文件拷到 `WORK` 目录（默认 `~/kvcachehive-regress`）再运行，
 `WORK` 请放在原生 Linux 文件系统上，不要放到 `/mnt/*` 这类跨系统挂载盘。
+不带参数默认跑全部用例；退出码 0 = 通过，1 = 输出里出现失败标记（FAIL / !!! / SAME(...)=False / parse_error|rpc_fail_lines|assert_or_exit 非 0），完整输出同时存档在 WORK 下的 `regress-output-<时间戳>.log`。
 
 | 用例 | 验证内容 | 通过标准 |
 |---|---|---|

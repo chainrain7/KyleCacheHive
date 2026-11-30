@@ -1,10 +1,11 @@
 #!/bin/bash
-# 集群回归测试。用法：bash scripts/regress.sh [t1 t2 ...]   （不带参数 = 跑全部）
+# 集群回归测试。用法：bash scripts/regress.sh [t1 t2 ...]   （不带参数 = 默认跑全部）
 # 前置：已经编译出 bin/（mkdir -p build && cd build && cmake .. && make -j$(nproc)）
 # 环境：Linux（依赖 muduo，只能在 Linux 下构建运行）。脚本会把 bin/ 里的可执行文件拷到 WORK 目录再跑，
 #       WORK 请指向原生 Linux 文件系统上的目录（跨系统挂载盘上新编译的二进制偶发 exec 失败，而且慢）。
 # 可配置：BIN=可执行文件目录（默认 <仓库>/bin）   WORK=运行目录（默认 ~/kvcachehive-regress）
-# 判读：每个用例末尾会打印结论行；出现 FAIL / FAILED / SAME(...)=False 即为回归
+# 判读：每个用例末尾会打印结论行；出现 FAIL / FAILED / SAME(...)=False 即为回归。脚本结尾自动扫描
+#       全程输出里的失败标记并决定退出码：0 = 通过，1 = 出现失败标记
 #
 #   t1 小快照(>=1KB)  t2 大快照(>=50KB)  t3 超大快照(>=200KB，验证分帧)
 #        —— 三组流程相同：kill -9 当前 leader（验证故障转移）-> 持续纯写直到快照达到目标大小 -> 重启全集群 -> 旧 leader 应追上
@@ -20,6 +21,8 @@ REPO=$(cd "$SCRIPT_DIR/.." && pwd)
 BIN=${BIN:-$REPO/bin}
 WORK=${WORK:-$HOME/kvcachehive-regress}
 mkdir -p "$WORK" && cd "$WORK" || exit 1
+OUT_LOG=$WORK/regress-output-$(date +%Y%m%d-%H%M%S).log
+exec > >(tee "$OUT_LOG") 2>&1
 STOP_ALL() { pkill -9 -x raftCoreRun 2>/dev/null; pkill -9 -x benchMain 2>/dev/null; pkill -9 -x kvRecoverTest 2>/dev/null; pkill -9 -x kvBigValueTest 2>/dev/null; }
 FRESH() { STOP_ALL; sleep 1; rm -f persist*.txt test.conf; }
 START() { setsid ./raftCoreRun -n 3 -f test.conf > "$1" 2>&1 < /dev/null & }
@@ -47,6 +50,8 @@ WRITE_UNTIL_SNAPSHOT() {
 }
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" "$BIN/kvRecoverTest" "$BIN/callerMain" "$BIN/provider" "$BIN/consumer" . 2>/dev/null
 cp -f "$BIN/kvBigValueTest" . 2>/dev/null
+
+if [ $# -eq 0 ]; then set -- t1 t2 t3 t4 t5 t6 t7 t8 t9; echo "未指定用例，默认跑全部：$*"; fi
 
 for t in "$@"; do
 case "$t" in
@@ -195,3 +200,15 @@ EOF
 esac
 done
 echo done
+
+# 结尾扫描全程输出里的失败标记并决定退出码：0 = 通过，1 = 出现失败标记（见头注释判读一节）
+sleep 1   # 等 tee 把缓冲写完
+MARK='FAIL|!!!|SAME\([A-Za-z]+\)=False|parse_error=[1-9]|rpc_fail_lines=[1-9]|assert_or_exit=[1-9]|assert_or_exit=.*\.log:[1-9]'
+FAILS=$(grep -nE "$MARK" "$OUT_LOG")
+if [ -n "$FAILS" ]; then
+  echo "$FAILS"
+  echo "regress FAILED（完整输出：$OUT_LOG）"
+  exit 1
+fi
+echo "regress PASS（本次用例：$*；完整输出：$OUT_LOG）"
+exit 0
