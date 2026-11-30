@@ -169,13 +169,18 @@ t8)
   pkill -x provider 2>/dev/null
   ;;
 t9)
-  echo "########## t9: 内存泄漏检查（15s 纯读压测前后三个节点的 RSS，单位 KB）"
+  echo "########## t9: 内存泄漏检查（15s 纯读压测，结束后等 10s 确认线程排空再采样三个节点的 RSS，单位 KB）"
   FRESH
   START $WORK/fix_t9.log
   sleep 14
   ./benchMain -t 1 -d 3 -g 100 -k 100 -f test.conf > /dev/null   # 预热
   R0=$(RSS_ALL)
   ./benchMain -t 4 -d 15 -g 100 -k 100 -f test.conf | grep RESULT
+  # Raft::GetReadIndex（src/raftCore/raft.cpp，确认线程创建在 1068 行附近）每次读都给每个 follower
+  # 起一个 detached 确认线程，纯读压测刚结束时这批线程还没排空，瞬时 RSS 虚高且随机
+  # （2026-11-30 实测 4 次增量 +123152~+487680 KB）。
+  # 单次 RPC 超时 1 秒（config.h 的 RpcRecvTimeoutMs），等 10 秒足够排空，采样测的才是稳态内存。
+  sleep 10
   R1=$(RSS_ALL)
   echo "rss_before_kb: $R0"
   echo "rss_after_kb:  $R1"

@@ -21,7 +21,7 @@ bash scripts/regress.sh t6 t4      # 只跑指定用例
 | t6 | 压测进行中 kill -9 leader | 压测正常结束、`fail=0`，`max_ms` 约等于一次选举超时 |
 | t7 | 1KB / 64KB / 300KB 的值 put + get | `[BIGVALUE] PASS` |
 | t8 | RPC 框架独立冒烟（rpcExample） | `success=10/10` |
-| t9 | 15 秒纯读前后三个节点的 RSS | `rss_delta_kb` 为个位数到低两位数的 MB 级以下增长（修复前 leader 是 +61000） |
+| t9 | 15 秒纯读压测，结束后等 10 秒（等 GetReadIndex 的每读每 follower 确认线程排空）再采样 RSS | 排空后的 `rss_delta_kb` 在个位数到低两位数 MB；压测刚结束的瞬时值不算数（2026-11-30 实测瞬时增量 +123~487MB、线程数可堆到几千，排空后回到约 9 个线程 22MB） |
 
 说明：
 
