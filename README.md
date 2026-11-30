@@ -28,21 +28,21 @@ client(clerk) ──Get/Put/Append──▶ KvServer(RPC) ──状态机──�
 - 长连接复用、per-channel 互斥、收发超时（SO_RCVTIMEO/SNDTIMEO）与部分写处理
 
 **存储层**
-- 跳表状态机（共享锁 + thread_local 随机层数引擎）
+- 跳表状态机（std::shared_mutex 读共享 / 写独占 + thread_local 随机层数引擎）
 - 单文件原子持久化：`[8B raftstate长度][raftstate][snapshot]` 成对原子落盘（临时文件 + fsync + rename），崩溃不会出现「截断日志 + 旧快照」的不一致对
 - clientId + requestId 幂等去重，保证客户端重试不重复执行
 
 ## 性能
 
-3 节点集群（WSL2 Ubuntu 22.04，回环网络），4 并发客户端线程，key 空间 100（已预先写满），日志关闭，每种负载 3 轮 × 10 秒取中位。`bash scripts/bench.sh` 可复现。测试时磁盘一次落盘（含两次 fsync）中位 1.7ms。
+3 节点集群（WSL2 Ubuntu 22.04，回环网络），4 并发客户端线程，key 空间 100（已预先写满），日志关闭，每种负载 3 轮 × 10 秒取中位。`bash scripts/bench.sh` 可复现。下表为 2026-11-30 工作流第二轮收尾实测，测试时磁盘一次落盘（含两次 fsync）中位 0.81ms。
 
 | 负载 | QPS | P50 | P99 |
 |---|---|---|---|
-| 混合 80% 读 / 20% 写 | **1,285** | 3.09 ms | 9.50 ms |
-| 纯读（ReadIndex） | **13,407** | 0.28 ms | 0.68 ms |
-| 纯写（共识提交） | **370** | 10.7 ms | 14.8 ms |
+| 混合 80% 读 / 20% 写 | **1,374** | 2.96 ms | 9.01 ms |
+| 纯读（ReadIndex） | **14,468** | 0.26 ms | 0.63 ms |
+| 纯写（共识提交） | **403** | 9.8 ms | 14.7 ms |
 
-作为对照，原项目实现的读写都走 raft 日志共识，在同一台机器上混合负载吞吐约 169 QPS（2026-11-20 测得）：混合负载约 7.6 倍，纯读按此推算约 80 倍。
+作为对照，原项目实现的读写都走 raft 日志共识，在同一台机器上混合负载吞吐约 169 QPS（2026-11-20 测得）：混合负载约 8.1 倍，纯读按此推算约 86 倍。性能数字随机器负载波动两成左右，比较只能在同一次会话里改动前后各测一次。
 
 纯写的延迟基本由磁盘决定：每次写要同步落盘两轮，P50 约为一次落盘耗时的 2 倍。磁盘忙的时候（fsync 中位 5.9ms）同样的代码纯写延迟会到单线程 11ms、双线程 21ms，所以写性能数字要连同 fsync 延迟一起看。
 
@@ -55,7 +55,7 @@ client(clerk) ──Get/Put/Append──▶ KvServer(RPC) ──状态机──�
 - **分区愈合**：`kill -STOP` 冻结 leader 期间触发快照，解冻后旧 leader 退位并在 1 秒内追平
 - **崩溃恢复**：`kill -9` 全集群 → 重启，已确认写入 10/10 完整恢复（单文件原子持久化 + leader no-op 条目间接提交历史日志）
 - **大值**：1KB / 64KB / 300KB 的值 put 后 get 一致
-- **内存**：15 秒约 20 万次纯读（ops=202457），压测结束后等 10 秒（等 GetReadIndex 的每读每 follower 确认线程排空）再采样 leader 常驻内存：增长 +14468 KB（约 14MB，2026-11-30 全量回归实测；另 2 次实测最大 +17300 KB / 16.9MB。修复每个 RPC 泄漏请求、响应消息之前，压测刚结束的瞬时采样会读到 +123~487MB，那是确认线程堆积的瞬时高位，不是泄漏）
+- **内存**：15 秒约 20 万次纯读（ops=202457），压测结束后等 10 秒（等 GetReadIndex 的每读每 follower 确认线程排空）再采样 leader 常驻内存：增长 +14468 KB（约 14MB，2026-11-30 全量回归实测；另 2 次实测最大 +17300 KB / 16.9MB；工作流第二轮验收的全量回归实测三节点 rss 增量 +284 / +8440 / +136 KB，最大 +8440 KB / 约 8.2MB。修复每个 RPC 泄漏请求、响应消息之前，压测刚结束的瞬时采样会读到 +123~487MB，那是确认线程堆积的瞬时高位，不是泄漏）
 - 500 轮顺序写读回归全过；压测零失败
 
 ## 快速开始
@@ -63,7 +63,7 @@ client(clerk) ──Get/Put/Append──▶ KvServer(RPC) ──状态机──�
 依赖：Linux（muduo/boost/protobuf，仅 Linux 编译）、CMake ≥ 3.22、C++20。
 
 ```bash
-mkdir -p build && cd build && cmake .. && make -j$(nproc)   # 调试日志: cmake -DKVRAFT_DEBUG=ON ..
+mkdir -p build && cd build && cmake .. && make -j$(nproc)   # 构建类型默认 Release（-DCMAKE_BUILD_TYPE=Debug 可覆盖），全局 -Wall -Wextra；调试日志: cmake -DKVRAFT_DEBUG=ON ..
 cd .. && bash scripts/regress.sh                            # 集群回归测试（约 8~10 分钟）；不带参数 = 默认跑全部，出现失败标记时以非零退出码结束
 bash scripts/bench.sh                                       # 性能测试
 
@@ -101,7 +101,7 @@ pkill -9 raftCoreRun && ./raftCoreRun -n 3 -f test.conf
 
 - RPC 为同步调用（无异步/流式）；handler 在 muduo 的 IO 线程里同步阻塞等待共识完成，单节点的并发处理能力受 IO 线程数限制
 - 每次写都同步落盘，而且 leader 是持着 raft 锁落的：整份 raft state 全量重写加两次 fsync，写吞吐的上限约为「1 / 持锁落盘耗时」
-- 跳表为整表共享锁
+- 跳表为整表一把锁（`std::shared_mutex`，读共享、写独占；per-node 锁与 epoch 回收未做）
 - 未实现成员变更与 Leader Lease
 - 服务发现为配置文件 + 启动同步，非注册中心方案
 
@@ -120,6 +120,11 @@ pkill -9 raftCoreRun && ./raftCoreRun -n 3 -f test.conf
 - PreVote 预投票、ReadIndex 线性一致读、写路径 pipeline 复制、leader no-op 条目
 - RPC 收发超时与部分写处理；applier 由固定轮询改为条件变量通知
 - 快照同步的在途保护与「快照装完立即续发日志」
+
+**工程质量（2026-11-30 工作流第二轮）**
+- ticker 协程对 `m_status` 的无锁读改 `std::atomic<int>`；跳表整表锁改 `std::shared_mutex`（读共享、写独占）
+- Snapshot / InstallSnapshot 落盘统一走 persist 层（保留状态签名去重）；InstallSnapshot 接收端补 lastApplied 比较，过期快照不再装进状态机
+- 清理死代码（旧状态机成员、空信号量声明、重复 defer 实现）；CMake 重写：显式源文件列表、构建类型可配（默认 Release）、全局 -Wall -Wextra
 
 **测试工具**
 - `benchMain` 压测、`kvRecoverTest` 崩溃恢复验证、`kvBigValueTest` 大值验证
