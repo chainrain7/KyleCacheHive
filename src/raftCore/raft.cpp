@@ -394,6 +394,11 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
     //        rf.lastSnapshotIncludeIndex)
     return;
   }
+  // 快照边界不高于状态机已应用水位时，状态机已应用过这批数据，向状态机安装过期快照会因跳表
+  // load_file 的 insert-only 语义把已删除的 key 复活（状态机回退），因此只有快照内容领先于
+  // 状态机已应用水位时才向状态机安装；
+  // raft 元数据（截断日志/推进水位/落盘）始终采纳快照（论文 Fig13 语义），只有状态机安装被条件化
+  const bool installToStateMachine = args->lastsnapshotincludeindex() > m_lastApplied;
   //截断日志，修改commitIndex和lastApplied
   //截断日志包括：日志长了，截断一部分，日志短了，全部清空，其实两个是一种情况
   //但是由于现在getSlicesIndexFromLogIndex的实现，不能传入不存在logIndex，否则会panic
@@ -411,14 +416,16 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   m_lastSnapshotIncludeTerm = args->lastsnapshotincludeterm();
 
   reply->set_term(m_currentTerm);
-  ApplyMsg msg;
-  msg.SnapshotValid = true;
-  msg.Snapshot = args->data();
-  msg.SnapshotTerm = args->lastsnapshotincludeterm();
-  msg.SnapshotIndex = args->lastsnapshotincludeindex();
+  if (installToStateMachine) {
+    ApplyMsg msg;
+    msg.SnapshotValid = true;
+    msg.Snapshot = args->data();
+    msg.SnapshotTerm = args->lastsnapshotincludeterm();
+    msg.SnapshotIndex = args->lastsnapshotincludeindex();
 
-  std::thread t(&Raft::pushMsgToKvServer, this, msg);  // 创建新线程并执行b函数，并传递参数
-  t.detach();
+    std::thread t(&Raft::pushMsgToKvServer, this, msg);  // 创建新线程并执行b函数，并传递参数
+    t.detach();
+  }
   //看下这里能不能再优化
   //    DPrintf("[func-InstallSnapshot-rf{%v}] receive snapshot from {%v} ,LastSnapShotIncludeIndex ={%v} ", rf.me,
   //    args.LeaderId, args.LastSnapShotIncludeIndex)
