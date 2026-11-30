@@ -25,9 +25,12 @@ elif "--atleast" in args:
     by = min(r["snapshot"] for r in rows)
     print("%s snapIdx_min=%d bytes_min=%d" % ("SNAP_OK" if idx > 0 and by >= need else "SNAP_LOW", idx, by))
 elif "--same" in args:
-    snaps = sorted(set((r["snapIdx"], r["snapshot"]) for r in rows))
-    logs = sorted(set(r["nlogs"] for r in rows))
-    print("SAME(snapshot)=%s %s   SAME(nlogs)=%s nlogs=%s" % (len(snaps) == 1, snaps, len(logs) == 1, logs))
+    # 一致性只看最后日志下标(snapIdx+nlogs): KvServer 每应用一条日志就比较一次已落盘的 raftstate 总大小
+    # (src/raftCore/kvServer.cpp 的 IfNeedToSendSnapShotCommand, 调用点在 GetCommandFromRaft 函数体内第 145 行附近),
+    # 该大小含已收到但还没应用的日志, 各节点越阈值截快照的下标会差 3~4 条而数据一致, 故快照点只作信息打印
+    lasts = sorted(set(int(r["snapIdx"]) + int(r["nlogs"]) for r in rows))
+    snaps = sorted(set((int(r["snapIdx"]), int(r["snapshot"])) for r in rows))
+    print("SAME(lastIdx)=%s lastIdx=%s   INFO(snapshot)=%s" % (len(lasts) == 1, lasts, snaps))
 else:
     for p, r in zip(paths, rows):
         print("%-14s file=%-8d raftstate=%-8d snapshot=%-8d | term=%s votedFor=%s snapIdx=%s snapTerm=%s nlogs=%s" % (

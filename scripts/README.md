@@ -15,7 +15,7 @@ bash scripts/regress.sh t6 t4      # 只跑指定用例
 
 | 用例 | 验证内容 | 通过标准 |
 |---|---|---|
-| t1 / t2 / t3 | kill -9 当前 leader → 故障转移 → 持续写入直到快照达到 1KB / 50KB / 200KB → 重启全集群 | 旧 leader 追平：三节点 `SAME(snapshot)=True` 且 `SAME(nlogs)=True`，`PASS (10/10)`，`parse_error=0` |
+| t1 / t2 / t3 | kill -9 当前 leader → 故障转移 → 持续写入直到快照达到 1KB / 50KB / 200KB → 重启全集群 | 旧 leader 追平：三节点 `SAME(lastIdx)=True`（最后日志下标一致即追平；快照点允许各节点差几条，输出里 INFO(snapshot) 仅作参考），`PASS (10/10)`，`parse_error=0` |
 | t4 | kill -STOP 冻结 leader（模拟分区）→ 触发快照 → 解冻 | 旧 leader 解冻后退位并在 1~2 秒内追平 |
 | t5 | 500 轮顺序写读、混合压测、kill -9 全集群后重启恢复 | `success=500`、`fail=0`、`PASS (10/10)` |
 | t6 | 压测进行中 kill -9 leader | 压测正常结束、`fail=0`，`max_ms` 约等于一次选举超时 |
@@ -36,7 +36,7 @@ bash scripts/regress.sh t6 t4      # 只跑指定用例
 ```bash
 python3 scripts/readstate.py persist0.txt persist1.txt persist2.txt            # 逐个打印 term / votedFor / snapIdx / 日志条数
 python3 scripts/readstate.py persist0.txt persist1.txt persist2.txt --leader   # 三个节点都投了同一个节点时，该节点即 leader
-python3 scripts/readstate.py persist0.txt persist1.txt persist2.txt --same     # 三个节点的快照、日志条数是否一致
+python3 scripts/readstate.py persist0.txt persist1.txt persist2.txt --same     # 三个节点最后日志下标（snapIdx+nlogs）是否一致；快照点是否相同只作信息打印，不算失败
 python3 scripts/readstate.py persist0.txt persist1.txt --atleast 200000        # 快照是否都达到指定字节数
 ```
 
