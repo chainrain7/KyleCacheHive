@@ -138,6 +138,12 @@ class Raft : public raftRpcProctoc::raftRpc {
   void leaderUpdateCommitIndex();
   bool matchLog(int logIndex, int logTerm);
   void persist();
+  /**
+   * \brief 快照落盘（Snapshot / InstallSnapshot 接收端共用，持锁调用）：
+   * 快照路径必须成对写 raftstate+snapshot（persist 只调 SaveRaftState，快照字节会丢），
+   * 写盘后同步更新 m_lastPersistedSig，否则下一次 persist() 会因签名滞后多做一次全量写盘
+   */
+  void persistSnapshot(const std::string& snapshot);
   void RequestVote(const raftRpcProctoc::RequestVoteArgs *args, raftRpcProctoc::RequestVoteReply *reply);
   bool UpToDate(int index, int term);
   int getLastLogIndex();
@@ -201,6 +207,10 @@ class Raft : public raftRpcProctoc::raftRpc {
   int GetLastSnapshotIncludeIndex();
 
  private:
+  /// 当前可持久化状态的签名：(term, votedFor, 快照Index, 快照Term, 日志条数, 末条日志Index, 末条日志Term)。
+  /// persist()/persistSnapshot() 用它与 m_lastPersistedSig 比对做落盘去重。持锁调用
+  std::tuple<int, int, int, int, int, int, int> computePersistSig();
+
   // for persist
 
   class BoostPersistRaftNode {

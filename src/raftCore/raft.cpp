@@ -425,7 +425,7 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   //持久化
   DPrintf("[func-InstallSnapshot-rf{%d}] 收到 leader{%d} 的快照 lastsnapshotincludeindex{%d} term{%d}", m_me,
           args->leaderid(), args->lastsnapshotincludeindex(), args->term());
-  m_persister->Save(persistData(), args->data());
+  persistSnapshot(args->data());
 }
 
 void Raft::pushMsgToKvServer(ApplyMsg msg) { applyChan->Push(msg); }
@@ -631,23 +631,37 @@ bool Raft::matchLog(int logIndex, int logTerm) {
   // }
 }
 
+// 当前可持久化状态的签名：(term, votedFor, 快照Index, 快照Term, 日志条数, 末条日志Index, 末条日志Term)。
+// persist() 与 persistSnapshot() 共用它做落盘去重比对。持锁调用
+std::tuple<int, int, int, int, int, int, int> Raft::computePersistSig() {
+  return {m_currentTerm,
+          m_votedFor,
+          m_lastSnapshotIncludeIndex,
+          m_lastSnapshotIncludeTerm,
+          static_cast<int>(m_logs.size()),
+          m_logs.empty() ? 0 : m_logs.back().logindex(),
+          m_logs.empty() ? 0 : m_logs.back().logterm()};
+}
+
 void Raft::persist() {
   // Your code here (2C).
   // 持久化去重：只有影响恢复正确性的状态（term/votedFor/快照边界/日志）发生变化时才写盘。
   // 原实现每条心跳 AE / 每次被拒投票都会全量序列化重写 raft state 文件，IO 放大严重。
-  std::tuple<int, int, int, int, int, int, int> sig{
-      m_currentTerm,
-      m_votedFor,
-      m_lastSnapshotIncludeIndex,
-      m_lastSnapshotIncludeTerm,
-      static_cast<int>(m_logs.size()),
-      m_logs.empty() ? 0 : m_logs.back().logindex(),
-      m_logs.empty() ? 0 : m_logs.back().logterm()};
+  const auto sig = computePersistSig();
   if (sig == m_lastPersistedSig) {
     return;
   }
   auto data = persistData();
   m_persister->SaveRaftState(data);
+  m_lastPersistedSig = sig;
+}
+
+// 快照路径（Snapshot / InstallSnapshot 接收端）专用：必须成对写 raftstate+snapshot，
+// 不能换成 persist()（它只调 SaveRaftState，快照字节会丢）。写盘后同步更新持久化签名，
+// 否则下一次 persist() 会因签名滞后于内存状态而多做一次全量写盘。持锁调用
+void Raft::persistSnapshot(const std::string& snapshot) {
+  const auto sig = computePersistSig();
+  m_persister->Save(persistData(), snapshot);
   m_lastPersistedSig = sig;
 }
 
@@ -1313,7 +1327,7 @@ void Raft::Snapshot(int index, std::string snapshot) {
   m_lastApplied = std::max(m_lastApplied, index);
 
   // rf.lastApplied = index //lastApplied 和 commit应不应该改变呢？？？ 为什么  不应该改变吧
-  m_persister->Save(persistData(), snapshot);
+  persistSnapshot(snapshot);
 
   DPrintf("[SnapShot]Server %d snapshot snapshot index {%d}, term {%d}, loglen {%d}", m_me, index,
           m_lastSnapshotIncludeTerm, m_logs.size());
