@@ -9,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -65,8 +66,9 @@ class Raft : public raftRpcProctoc::raftRpc {
   // 不再随心跳堆积线程）。当选时不重置——旧任期的在途 RPC 返回时会自行清掉
   std::vector<bool> m_snapshotInflight;
   enum Status { Follower, Candidate, Leader };
-  // 身份
-  Status m_status;
+  // 身份。atomic：electionTimeOutTicker/leaderHearBeatTicker 两个协程在锁外无锁读它，
+  // 普通 int 属于数据竞争；取值仍用上面 enum 的常量，写入点都在 m_mtx 内
+  std::atomic<int> m_status{Follower};
 
   std::shared_ptr<LockQueue<ApplyMsg>> applyChan;  // client从这里取日志（2B），client与raft通信的接口
   // ApplyMsgQueue chan ApplyMsg // raft内部使用的chan，applyChan是用于和服务层交互，最后好像没用上
