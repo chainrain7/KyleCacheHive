@@ -16,6 +16,7 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -138,7 +139,7 @@ class SkipList {
   // skiplist current element count
   int _element_count;
 
-  std::mutex _mtx;  // mutex for critical section
+  std::shared_mutex _mtx;  // 读写锁：读操作共享加锁，写操作独占加锁
 };
 
 // create new node
@@ -173,7 +174,7 @@ level 0         1    4   9 10         30   40  | 50 |  60      70       100
 */
 template <typename K, typename V>
 int SkipList<K, V>::insert_element(const K key, const V value) {
-  _mtx.lock();
+  std::unique_lock<std::shared_mutex> lock(_mtx);
   Node<K, V> *current = this->_header;
 
   // create update array and initialize it
@@ -197,7 +198,6 @@ int SkipList<K, V>::insert_element(const K key, const V value) {
     if (Debug) {
       std::cout << "key: " << key << ", exists" << std::endl;
     }
-    _mtx.unlock();
     return 1;
   }
 
@@ -228,13 +228,13 @@ int SkipList<K, V>::insert_element(const K key, const V value) {
     }
     _element_count++;
   }
-  _mtx.unlock();
   return 0;
 }
 
 // Display skip list
 template <typename K, typename V>
 void SkipList<K, V>::display_list() {
+  std::shared_lock<std::shared_mutex> lock(_mtx);
   std::cout << "\n*****Skip List*****"
             << "\n";
   for (int i = 0; i <= _skip_list_level; i++) {
@@ -252,6 +252,7 @@ void SkipList<K, V>::display_list() {
 // Dump data in memory to file
 template <typename K, typename V>
 std::string SkipList<K, V>::dump_file() {
+  std::shared_lock<std::shared_mutex> lock(_mtx);
   // std::cout << "dump_file-----------------" << std::endl;
   //
   //
@@ -275,6 +276,8 @@ std::string SkipList<K, V>::dump_file() {
 // Load data from disk
 template <typename K, typename V>
 void SkipList<K, V>::load_file(const std::string &dumpStr) {
+  // 注意：不得在此加外层锁：本函数内部逐条调用 insert_element，其内部已独占加锁，
+  // shared_mutex 不可重入，外层再加锁会自锁死。调用方应保证不加锁调用本函数。
   // _file_reader.open(STORE_FILE);
   // std::cout << "load_file-----------------" << std::endl;
   // std::string line;
@@ -309,6 +312,7 @@ void SkipList<K, V>::load_file(const std::string &dumpStr) {
 // Get current SkipList size
 template <typename K, typename V>
 int SkipList<K, V>::size() {
+  std::shared_lock<std::shared_mutex> lock(_mtx);
   return _element_count;
 }
 
@@ -335,7 +339,7 @@ bool SkipList<K, V>::is_valid_string(const std::string &str) {
 // Delete element from skip list
 template <typename K, typename V>
 void SkipList<K, V>::delete_element(K key) {
-  _mtx.lock();
+  std::unique_lock<std::shared_mutex> lock(_mtx);
   Node<K, V> *current = this->_header;
   Node<K, V> *update[_max_level + 1];
   memset(update, 0, sizeof(Node<K, V> *) * (_max_level + 1));
@@ -369,7 +373,6 @@ void SkipList<K, V>::delete_element(K key) {
     delete current;
     _element_count--;
   }
-  _mtx.unlock();
   return;
 }
 
@@ -408,6 +411,7 @@ level 0         1    4   9 10         30   40    50+-->60      70       100
 */
 template <typename K, typename V>
 bool SkipList<K, V>::search_element(K key, V &value) {
+  std::shared_lock<std::shared_mutex> lock(_mtx);
   if (Debug) {
     std::cout << "search_element-----------------" << std::endl;
   }
