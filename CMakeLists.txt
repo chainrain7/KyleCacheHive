@@ -8,8 +8,12 @@ project(KyleCacheHive)
 
 
 set(CMAKE_CXX_STANDARD 20)
-# 生成debug版本，可以进行gdb调试
-set(CMAKE_BUILD_TYPE "Debug")
+# 全局编译告警选项，无 -Werror，不阻塞构建
+add_compile_options(-Wall -Wextra)
+# 构建类型可配：默认 Release，可用 -DCMAKE_BUILD_TYPE=Debug 覆盖
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 # 调试日志开关（DPrintf 与热路径打印），默认关闭；压测必须保持关闭
 option(KVRAFT_DEBUG "Enable verbose raft/kvserver debug logging" OFF)
@@ -42,7 +46,7 @@ add_subdirectory(src)
 # example包含了使用的示例代码
 add_subdirectory(example)
 
-add_library(skip_list_on_raft STATIC  ${src_rpc} ${src_fiber} ${rpc_example} ${raftsource} ${src_raftCore} ${src_raftRpcPro})
+add_library(skip_list_on_raft STATIC ${src_rpc} ${src_fiber} ${src_raftCore} ${src_raftRpcPro})
 target_link_libraries(skip_list_on_raft muduo_net muduo_base pthread dl)
 # 添加格式化目标 start
 # from : https://blog.csdn.net/guotianqing/article/details/121661067

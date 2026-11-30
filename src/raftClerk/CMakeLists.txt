@@ -1,7 +1,5 @@
-# 获取当前源文件所在目录的绝对路径
-get_filename_component(SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}" ABSOLUTE)
-
-# 将该目录下所有源文件添加到 SRC_LIST 变量中
-aux_source_directory(${SRC_DIR} SRC_LIST)
-
-set(src_raftClerk ${SRC_LIST} CACHE INTERNAL "Description of the variable")
+# 显式列出源文件（绝对路径），替代 aux_source_directory
+set(src_raftClerk
+        ${CMAKE_CURRENT_SOURCE_DIR}/clerk.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/raftServerRpcUtil.cpp
+        CACHE INTERNAL "src/raftClerk 源文件列表")

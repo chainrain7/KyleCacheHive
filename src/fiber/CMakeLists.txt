@@ -1,9 +1,14 @@
-# 获取当前源文件所在目录的绝对路径
-get_filename_component(SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}" ABSOLUTE)
+# 显式列出源文件（绝对路径），替代 aux_source_directory
+set(src_fiber
+        ${CMAKE_CURRENT_SOURCE_DIR}/fd_manager.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/fiber.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/hook.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/iomanager.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/scheduler.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/thread.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/timer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/utils.cpp
+        CACHE INTERNAL "src/fiber 源文件列表")
 
-# 将该目录下所有源文件添加到 SRC_LIST 变量中
-aux_source_directory(${SRC_DIR} SRC_LIST)
-
-add_library(fiber_lib ${SRC_LIST})
+add_library(fiber_lib ${src_fiber})
 target_link_libraries(fiber_lib -ldl)
-set(src_fiber ${SRC_LIST} CACHE INTERNAL "Description of the variable")
