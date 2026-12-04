@@ -104,8 +104,10 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
       m_logs.push_back(args->entries(i));
     }
 
-    // 带来了条目就一定处理到最后一条：冲突的旧条目已删除，新条目已追加
-    myAssert(args->entries_size() == 0 || getLastLogIndex() == args->prevlogindex() + args->entries_size(),
+    // 带来了条目，本地日志就一定覆盖到最后一条：冲突的旧条目已删除、新条目已追加。
+    // 只能断言 >=，不能断言相等：条目范围之外的本地日志可能比 leader 发来的这段更长——
+    // leader 回缩 nextIndex 之后重传旧区间时，follower 早就有了这些条目（全部匹配、没有冲突），日志长度不变
+    myAssert(getLastLogIndex() >= args->prevlogindex() + args->entries_size(),
              format("[func-AppendEntries1-rf{%d}] rf.getLastLogIndex(){%d} != args.PrevLogIndex{%d}+len(args.Entries){%d}",
                     m_me, getLastLogIndex(), args->prevlogindex(), args->entries_size()));
     // if len(args.Entries) > 0 {
