@@ -54,6 +54,10 @@ std::string format(const char* format_str, Args... args) {
 
 std::chrono::_V2::system_clock::time_point now();
 
+// 单调时钟的当前时刻。"距上次过了多久"这类判断（leader lease、CheckQuorum、最近一次收到 leader 消息的时间）
+// 都用它：系统时间被 NTP 往回拨的时候，system_clock 会让"刚发生的事"看起来是很久以前的
+inline std::chrono::steady_clock::time_point nowSteady() { return std::chrono::steady_clock::now(); }
+
 std::chrono::milliseconds getRandomizedElectionTimeout();
 void sleepNMilliseconds(int N);
 

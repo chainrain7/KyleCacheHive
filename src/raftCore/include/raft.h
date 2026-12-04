@@ -74,6 +74,20 @@ class Raft : public raftRpcProctoc::raftRpc {
   // 会访问到还没初始化的成员；三个 RPC handler 入口先看这个标志，未就绪时回一个对方会忽略的应答
   std::atomic<bool> m_initialized{false};
 
+  // ---- Leader lease（线性一致读）与 CheckQuorum ----
+  // follower 对本任期心跳的最近一次确认。记的是那次 AE 的发送时刻而不是应答到达的时刻，
+  // 这样租约时长不受应答快慢影响（应答再慢，follower 处理它的时刻也一定不早于发送时刻）。
+  // m_ackTerm[i] 不等于当前任期的记录不算数：旧任期的确认不能给新任期续租
+  std::vector<std::chrono::steady_clock::time_point> m_lastAckSendTime;
+  std::vector<int> m_ackTerm;
+  std::chrono::steady_clock::time_point m_becameLeaderTime{};
+  // 最近一次收到 leader 的 AE / 快照的时刻（init 时取启动时刻）。
+  // 之后 minRandomizedElectionTime 之内本节点不响应任何投票请求——这是租约读安全的前提：
+  // 旧 leader 的租约要靠某个 follower 的确认维持，而同一个 follower 在这段时间里不可能投票选出新 leader，
+  // 所以租约有效期间不可能有别的 leader 当选，本地的 commitIndex 就是一致读位点。
+  //（刚重启的节点也遵守：它重启前可能刚确认过某个 leader 的心跳，只是自己不记得了）
+  std::chrono::steady_clock::time_point m_lastLeaderContact{};
+
   std::shared_ptr<LockQueue<ApplyMsg>> applyChan;  // client从这里取日志（2B），client与raft通信的接口
   // ApplyMsgQueue chan ApplyMsg // raft内部使用的chan，applyChan是用于和服务层交互，最后好像没用上
 
@@ -199,11 +213,19 @@ class Raft : public raftRpcProctoc::raftRpc {
    * leader 记录当前 (term, commitIndex)，向所有 follower 发一轮心跳确认多数派
    * 仍然认可自己的 leader 身份；确认成功后返回该 commitIndex，调用方等状态机
    * 应用到该 index 后读本地状态机即是线性一致的。
-   * Get 请求由此不再写入 raft 日志，读吞吐大幅提升。
+   * 现在只在租约无效时走这条确认轮（见 LeaseReadIndex），所以要阻塞等 follower 应答的调用请放在业务线程池里
    * \param readIndex 出参：安全的一致读位点
    * \return 自己是 leader 且多数派确认成功返回 true
    */
   bool GetReadIndex(int* readIndex);
+
+  /**
+   * \brief 租约读：自己是 leader、并且 LeaderLeaseTimeoutMs 内得到过多数派对本任期心跳的确认时，
+   * 直接把本地 commitIndex 作为一致读位点返回。不阻塞、不发 RPC、不起线程。
+   * 安全性依赖 m_lastLeaderContact 的说明（follower 收到 leader 消息后一段时间内不投票）。
+   * 租约无效时返回 false，调用方改走 GetReadIndex 的确认轮。
+   */
+  bool LeaseReadIndex(int* readIndex);
 
   /**
    * \brief 当前快照边界（重启恢复时 kvServer 用它初始化自己的 applied 水位）
@@ -217,6 +239,12 @@ class Raft : public raftRpcProctoc::raftRpc {
   /// 当前可持久化状态的签名：(term, votedFor, 快照Index, 快照Term, 日志条数, 末条日志Index, 末条日志Term)。
   /// persist()/persistSnapshot() 用它与 m_lastPersistedSig 比对做落盘去重。持锁调用
   std::tuple<int, int, int, int, int, int, int> computePersistSig();
+
+  // ---- 持锁调用的 lease / CheckQuorum 辅助 ----
+  // 过半 follower（不含自己）在 window 这段时间内确认过本任期的心跳
+  bool quorumAckedWithin(std::chrono::milliseconds window, std::chrono::steady_clock::time_point now);
+  // 记下 follower 对本任期（term）心跳的确认，sendTime 是那次 AE 的发送时刻
+  void recordLeaderAckLocked(int server, int term, std::chrono::steady_clock::time_point sendTime);
 
   // for persist
 

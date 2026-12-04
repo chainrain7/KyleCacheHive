@@ -32,6 +32,17 @@ const int RpcRecvTimeoutMs = 1000;
 // 期间调用线程一直卡在 channel 的串行锁上
 const int RpcConnectTimeoutMs = 1000;
 
+// Leader lease（线性一致读）：leader 在最近 LeaderLeaseTimeoutMs 内得到过多数派对本任期心跳的确认，
+// 就可以直接用本地 commitIndex 作为一致读位点，不用每次读都发一轮确认。
+// 安全前提：follower 在收到 leader 的 AE/快照之后 minRandomizedElectionTime 之内不响应任何投票请求，
+// 所以旧 leader 的租约有效期间不可能有新 leader 当选——租约时长必须小于最小的选举超时
+const int LeaderLeaseTimeoutMs = 150;
+
+// CheckQuorum：leader 连续这么久没有得到多数派的确认就退位。取得比选举超时宽：follower 落盘慢、
+// 快照传输卡住的时候心跳确认会暂时中断，不该因此重新选举；真正失联时它能更快让位，
+// 客户端直接得到 ErrWrongLeader，不用每个写请求都白等一个共识超时
+const int CheckQuorumTimeoutMs = 1000;
+
 // 协程相关设置
 
 const int FIBER_THREAD_NUM = 1;              // 协程库中线程池大小

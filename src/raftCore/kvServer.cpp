@@ -111,24 +111,46 @@ void KvServer::ExecutePutOpOnKVDB(Op op) {
 
 // 处理来自clerk的Get RPC
 void KvServer::Get(const raftKVRpcProctoc::GetArgs *args, raftKVRpcProctoc::GetReply *reply) {
-  // 线性一致读 ReadIndex（raft thesis §6.4 / etcd）：
-  // Get 不再作为日志条目走 raft 共识。leader 先发一轮心跳确认多数派仍认可自己的
-  // leader 身份，确认成功后等状态机应用到该 commitIndex，再读本地跳表。
-  // 读请求不写日志、不占 apply 通道，读吞吐大幅提升。
-  int readIndex = -1;
-  if (!m_raftNode->GetReadIndex(&readIndex)) {
-    reply->set_err(ErrWrongLeader);  //不是leader或多数派确认失败，让clerk换节点重试
+  // 不是 leader 直接拒绝，不阻塞，留在网络线程里处理
+  if (!m_raftNode->IsLeader()) {
+    reply->set_err(ErrWrongLeader);
     return;
   }
+  // 线性一致读（raft thesis §6.4 / etcd）：leader 确认自己仍是 leader 时的 commitIndex 就是一致读位点，
+  // 等状态机应用到该位点之后读本地跳表。读请求不写日志、不占 apply 通道。
+  //
+  // 快路径——租约有效（LeaderLeaseTimeoutMs 内得到过多数派对本次任期心跳的确认）：读位点直接取 commitIndex，
+  // 整个 handler 不阻塞、不发 RPC，留在网络线程里执行。
+  // 慢路径——租约无效（刚当选、follower 失联、自己被分区）：退回 ReadIndex 确认轮，要等 follower 应答，
+  // 调用 RpcProvider::DeferToWorkerPool() 把请求转交业务线程池（转交后 handler 从头在池线程里重新执行，
+  // 那边再调用返回 false，就走到下面的确认轮）
+  int readIndex = -1;
+  if (!m_raftNode->LeaseReadIndex(&readIndex)) {
+    if (RpcProvider::DeferToWorkerPool()) {
+      return;
+    }
+    if (!m_raftNode->GetReadIndex(&readIndex)) {
+      reply->set_err(ErrWrongLeader);  //不是leader或多数派确认失败，让clerk换节点重试
+      return;
+    }
+  }
 
-  // 等待状态机应用到 readIndex（新任 leader 的状态机可能还没追平 commitIndex）
+  // 等待状态机应用到 readIndex。通常 applier 早就追平了，直接读；没追平（一大批日志正在应用、或者刚装完快照）
+  // 才需要等，等待同样放到业务线程池里做
   std::unique_lock<std::mutex> lg(m_mtx);
-  bool caughtUp =
-      m_applyCv.wait_for(lg, std::chrono::milliseconds(CONSENSUS_TIMEOUT),
-                         [this, &readIndex]() { return m_lastAppliedIndex >= readIndex; });
-  if (!caughtUp) {
-    reply->set_err(ErrWrongLeader);  //超时未追平（可能已易主），让clerk换节点重试
-    return;
+  if (m_lastAppliedIndex < readIndex) {
+    lg.unlock();
+    if (RpcProvider::DeferToWorkerPool()) {
+      return;
+    }
+    lg.lock();
+    bool caughtUp =
+        m_applyCv.wait_for(lg, std::chrono::milliseconds(CONSENSUS_TIMEOUT),
+                           [this, &readIndex]() { return m_lastAppliedIndex >= readIndex; });
+    if (!caughtUp) {
+      reply->set_err(ErrWrongLeader);  //超时未追平（可能已易主），让clerk换节点重试
+      return;
+    }
   }
 
   std::string value;

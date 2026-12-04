@@ -44,6 +44,8 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
   m_status = Follower;  // 这里是有必要的，因为如果candidate收到同一个term的leader的AE，需要变成follower
   // term相等
   m_lastResetElectionTime = now();
+  // 收到了现任 leader 的消息：之后 minRandomizedElectionTime 之内不响应投票请求（leader 租约读的安全前提）
+  m_lastLeaderContact = nowSteady();
   //  DPrintf("[	AppendEntries-func-rf(%v)		] 重置了选举超时定时器\n", rf.me);
 
   // 不能无脑的从prevlogIndex开始阶段日志，因为rpc可能会延迟，导致发过来的log是很久之前的
@@ -261,6 +263,18 @@ void Raft::doHeartBeat() {
       replicateToPeer(i);
     }
     m_lastResetHearBeatTime = now();  // leader发送心跳，就不是随机时间了
+
+    // CheckQuorum：当选满 CheckQuorumTimeoutMs 之后，如果这么久之内一直没有得到多数派对自己心跳的确认，
+    // 说明已经和集群失联，主动退位成 follower。不退位的话它还占着 leader 身份：每个写请求都要白等一个共识超时
+    // 才告诉客户端"我不是 leader"。阈值取得比选举超时宽（follower 落盘慢、快照传输卡住时确认会暂时中断），
+    // 当选后的第一轮心跳确认也需要时间，所以先看当选了多久
+    const auto nowSt = nowSteady();
+    if (nowSt - m_becameLeaderTime >= std::chrono::milliseconds(CheckQuorumTimeoutMs) &&
+        !quorumAckedWithin(std::chrono::milliseconds(CheckQuorumTimeoutMs), nowSt)) {
+      DPrintf("[func-Raft::doHeartBeat()-Leader: {%d}] 连续 %d ms 没有得到多数派确认，退位", m_me, CheckQuorumTimeoutMs);
+      m_status = Follower;
+      m_lastResetElectionTime = now();  // 之后按普通的选举超时重新参选
+    }
   }
 }
 
@@ -400,6 +414,7 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   }
   m_status = Follower;
   m_lastResetElectionTime = now();
+  m_lastLeaderContact = nowSteady();  // 同 AppendEntries1：收到现任 leader 的消息后一段时间不响应投票
   // 任何返回路径都必须填 term：字段全是默认值的响应序列化后是 0 字节，没有分帧时客户端什么都收不到，
   // 只能等到超时。leader 重发快照时会因此误判为失败，永远不给该节点发送快照之后的日志
   reply->set_term(m_currentTerm);
@@ -525,6 +540,7 @@ void Raft::leaderSendSnapShot(int server) {
           args.lastsnapshotincludeindex(), args.term());
 
   raftRpcProctoc::InstallSnapshotResponse reply;
+  const auto sendTime = nowSteady();  // follower 回包同样算它对本任期 leader 身份的确认，按发送时刻计
   lk.unlock();  // RPC 期间不持锁
   bool ok = m_peers[server]->InstallSnapshot(&args, &reply);
   lk.lock();
@@ -545,6 +561,7 @@ void Raft::leaderSendSnapShot(int server) {
     m_lastResetElectionTime = now();
     return;
   }
+  recordLeaderAckLocked(server, m_currentTerm, sendTime);
   m_matchIndex[server] = args.lastsnapshotincludeindex();
   m_nextIndex[server] = m_matchIndex[server] + 1;
   DPrintf("[func-leaderSendSnapShot-rf{%d}] 节点{%d}快照安装成功 matchIndex{%d} nextIndex{%d} lastLogIndex{%d}", m_me,
@@ -699,6 +716,18 @@ void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProct
 
   // Your code here (2A, 2B).
 
+  // 最近 minRandomizedElectionTime 内收到过现任 leader 的 AE/快照：说明集群里有一个自己联系得上的 leader，
+  // 这时谁来拉票都不给（预投票和正式投票都一样）。两个作用：
+  //  1. leader 租约读的安全前提（见 raft.h 里 m_lastLeaderContact 的说明）：旧 leader 的租约靠 follower 的确认维持，
+  //     同一个 follower 在这段时间里不可能投票选出新 leader；
+  //  2. 防止被分区后重新联网的节点扰乱集群：它的日志并不旧，预投票本来会赢，但 leader 其实还活着。
+  // 候选人拿不到票会在下一个选举超时重试；leader 真的失联时各节点的 m_lastLeaderContact 都会过期，故障转移不受影响
+  if (nowSteady() - m_lastLeaderContact < std::chrono::milliseconds(minRandomizedElectionTime)) {
+    reply->set_term(m_currentTerm);
+    reply->set_votestate(Voted);
+    reply->set_votegranted(false);
+    return;
+  }
   if (args->isprevote()) {
     // 预投票（PreVote）：只表达"如果你的日志够新、这个 term 我愿意投你"的意见，
     // 不更新本地 term/votedFor、不落盘、不重置选举定时器（避免预投票抑制别人的正常选举）
@@ -937,6 +966,7 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
     }
     //	第一次变成leader，初始化状态和nextIndex、matchIndex
     m_status = Leader;
+    m_becameLeaderTime = nowSteady();
 
     DPrintf("[func-sendRequestVote rf{%d}] elect success  ,current term:{%d} ,lastLogIndex:{%d}\n", m_me, m_currentTerm,
             getLastLogIndex());
@@ -948,6 +978,7 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
       m_aeInflight[i] = false;            // 新任期清理上一任期的在途状态
       m_aePending[i] = false;
       m_aeEpoch[i]++;  // 旧任期的在途 AE 返回后凭 epoch 比对自动失效
+      m_ackTerm[i] = -1;  // 新任期的租约从零开始：选举时的选票不算心跳确认，要等 follower 对本任期心跳的真实应答
     }
     {
       // 当选后立即追加一条 no-op 空操作（etcd/TiKV 同款实践）：
@@ -977,6 +1008,7 @@ bool Raft::sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProct
   // 如果网络不通的话肯定是没有返回的，不用一直重试（心跳 tick 会兜底重发）
   DPrintf("[func-Raft::sendAppendEntries-raft{%d}] leader 向节点{%d}发送AE rpc開始 ， args->entries_size():{%d}", m_me,
           server, args->entries_size());
+  const auto sendTime = nowSteady();  // leader 租约按 AE 的发送时刻计时
   bool ok = m_peers[server]->AppendEntries(args.get(), reply.get());
 
   std::lock_guard<std::mutex> lg1(m_mtx);
@@ -1014,6 +1046,9 @@ bool Raft::sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProct
 
   myAssert(reply->term() == m_currentTerm,
            format("reply.Term{%d} != rf.currentTerm{%d}   ", reply->term(), m_currentTerm));
+  // follower 处理了这次 AE 并回了本任期的 term：它的日志可能没跟上（success=false），但身份确认有效，
+  // 给 leader 租约和 CheckQuorum 记一笔
+  recordLeaderAckLocked(server, m_currentTerm, sendTime);
   if (!reply->success()) {
     //日志不匹配，正常来说就是index要往前-1，既然能到这里，第一个日志（idnex =
     // 1）发送后肯定是匹配的，因此不用考虑变成负数 因为真正的环境不会知道是服务器宕机还是发生网络分区了
@@ -1078,7 +1113,52 @@ int Raft::GetLastSnapshotIncludeIndex() {
   return m_lastSnapshotIncludeIndex;
 }
 
+bool Raft::LeaseReadIndex(int* readIndex) {
+  std::lock_guard<std::mutex> lg(m_mtx);
+  if (m_status != Leader) {
+    return false;
+  }
+  // 单节点集群自己就是多数派，没有心跳确认可言
+  if (m_peers.size() > 1 && !quorumAckedWithin(std::chrono::milliseconds(LeaderLeaseTimeoutMs), nowSteady())) {
+    return false;
+  }
+  *readIndex = m_commitIndex;
+  return true;
+}
+
+bool Raft::quorumAckedWithin(std::chrono::milliseconds window, std::chrono::steady_clock::time_point now) {
+  if (m_peers.size() <= 1) {
+    return true;  // 单节点集群自己就是多数派
+  }
+  // 自己算一票：凑过半还需要 m_peers.size() / 2 个 follower（3 节点要 1 个，5 节点要 2 个）
+  const size_t need = m_peers.size() / 2;
+  size_t acked = 0;
+  for (int i = 0; i < static_cast<int>(m_peers.size()); i++) {
+    if (i == m_me || m_ackTerm[i] != m_currentTerm) {
+      continue;  // 旧任期的确认不算数
+    }
+    if (now - m_lastAckSendTime[i] <= window) {
+      ++acked;
+    }
+  }
+  return acked >= need;
+}
+
+void Raft::recordLeaderAckLocked(int server, int term, std::chrono::steady_clock::time_point sendTime) {
+  if (server < 0 || server >= static_cast<int>(m_lastAckSendTime.size())) {
+    return;
+  }
+  m_ackTerm[server] = term;
+  m_lastAckSendTime[server] = sendTime;
+}
+
 bool Raft::GetReadIndex(int* readIndex) {
+  // 租约有效就不用发确认轮：正常情况下读都从这里直接返回
+  if (LeaseReadIndex(readIndex)) {
+    return true;
+  }
+  // 租约无效（刚当选、follower 失联、自己被分区）时的兜底：向所有 follower 发一轮心跳，等多数派确认。
+  // 最长阻塞 100ms，调用方要保证自己运行在业务线程池里（KvServer::Get 先调用了 DeferToWorkerPool）
   // 多数派确认上下文：acks 从 1 起步（算上自己）
   struct ReadConfirmCtx {
     std::mutex m;
@@ -1121,9 +1201,12 @@ bool Raft::GetReadIndex(int* readIndex) {
         args->set_leaderid(m_me);
         args->set_prevlogindex(m_lastSnapshotIncludeIndex);
         args->set_prevlogterm(m_lastSnapshotIncludeTerm);
-        args->set_leadercommit(m_commitIndex);  // 空entries心跳，顺带推进follower的commitIndex
+        // leadercommit 照实填。follower 的提交点不会因为这条消息越过快照边界
+        //（提交点最多推进到 prevLogIndex + 本次条数），推进 follower 的提交点靠正常心跳
+        args->set_leadercommit(m_commitIndex);
       }
       auto reply = std::make_shared<raftRpcProctoc::AppendEntriesReply>();
+      const auto sendTime = nowSteady();
       bool ok = m_peers[i]->AppendEntries(args.get(), reply.get());
       if (!ok) {
         return;
@@ -1137,6 +1220,10 @@ bool Raft::GetReadIndex(int* readIndex) {
           m_votedFor = -1;
           persist();
           return;
+        }
+        // 这一轮确认本身就是一次心跳：给租约记一笔，之后的读就能走租约快路径，不用再发确认轮
+        if (reply->term() == term && m_status == Leader && m_currentTerm == term) {
+          recordLeaderAckLocked(i, term, sendTime);
         }
       }
       if (reply->term() != term) {
@@ -1237,11 +1324,19 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
     m_aePending.push_back(false);
     m_aeEpoch.push_back(0);
     m_snapshotInflight.push_back(false);
+    m_lastAckSendTime.push_back(std::chrono::steady_clock::time_point{});
+    m_ackTerm.push_back(-1);
   }
   m_votedFor = -1;
 
   m_lastSnapshotIncludeIndex = 0;
   m_lastSnapshotIncludeTerm = 0;
+  // 刚启动（或重启）：从现在起 minRandomizedElectionTime 之内不响应投票请求。
+  // 重启的节点可能在崩溃前刚确认过某个 leader 的心跳、而这份记忆没有持久化，保守地当成"刚收到过"处理。
+  // 冷启动时各节点几乎同时启动，选举定时器（300~500ms）几乎都在这个窗口之后才到期；
+  // 偶尔有一轮选举正好卡在窗口边缘被拒，候选人下一个选举超时重试即可
+  m_lastLeaderContact = nowSteady();
+  m_becameLeaderTime = nowSteady();
   m_lastResetElectionTime = now();
   m_lastResetHearBeatTime = now();
 
