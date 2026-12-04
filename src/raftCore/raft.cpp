@@ -68,56 +68,59 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     //  DPrintf("[func-AppendEntries-rf{%v}] 拒绝了节点{%v}，因为log太老，返回值：{%v}\n", rf.me, args.LeaderId, reply)
     return;
   }
-  //	本机日志有那么长，冲突(same index,different term),截断日志
+  //	本机日志有那么长：先做日志一致性检查，再处理 follower 日志与本次条目的冲突
   // 注意：这里目前当args.PrevLogIndex == rf.lastSnapshotIncludeIndex与不等的时候要分开考虑，可以看看能不能优化这块
   if (matchLog(args->prevlogindex(), args->prevlogterm())) {
-    //	todo：	整理logs
-    //，不能直接截断，必须一个一个检查，因为发送来的log可能是之前的，直接截断可能导致"取回"已经在follower日志中的条目
-    // 那意思是不是可能会有一段发来的AE中的logs中前半是匹配的，后半是不匹配的，这种应该：1.follower如何处理？ 2.如何给leader回复
-    // 3. leader如何处理
-
-    for (int i = 0; i < args->entries_size(); i++) {
-      auto log = args->entries(i);
-      if (log.logindex() > getLastLogIndex()) {
-        //超过就直接添加日志
-        m_logs.push_back(log);
-      } else {
-        //没超过就比较是否匹配，不匹配再更新，而不是直接截断
-        // todo ： 这里可以改进为比较对应logIndex位置的term是否相等，term相等就代表匹配
-        //  todo：这个地方放出来会出问题,按理说index相同，term相同，log也应该相同才对
-        // rf.logs[entry.Index-firstIndex].Term ?= entry.Term
-
-        if (m_logs[getSlicesIndexFromLogIndex(log.logindex())].logterm() == log.logterm() &&
-            m_logs[getSlicesIndexFromLogIndex(log.logindex())].command() != log.command()) {
-          //相同位置的log ，其logTerm相等，但是命令却不相同，不符合raft的前向匹配，异常了！
-          myAssert(false, format("[func-AppendEntries-rf{%d}] 两节点logIndex{%d}和term{%d}相同，但是其command{%d:%d}   "
-                                 " {%d:%d}却不同！！\n",
-                                 m_me, log.logindex(), log.logterm(), m_me,
-                                 m_logs[getSlicesIndexFromLogIndex(log.logindex())].command(), args->leaderid(),
-                                 log.command()));
-        }
-        if (m_logs[getSlicesIndexFromLogIndex(log.logindex())].logterm() != log.logterm()) {
-          //不匹配就更新
-          m_logs[getSlicesIndexFromLogIndex(log.logindex())] = log;
-        }
+    // 按论文 Fig2 的规则处理冲突：找到第一条冲突的条目（下标相同、任期不同），删掉它和它之后的所有日志，
+    // 再追加本次带来的条目。
+    //（原来是逐条"任期不同就原地覆盖"：本次条目比本地日志短的时候，本地多出来的旧任期条目会留在日志末尾。
+    //  那是上一个 leader 没提交成功的写入，按 Raft 的语义必须删除；留着的话最后日志下标和 leader 对不上，
+    //  这段残留被覆盖之前，该节点因为日志的任期更旧而选不上 leader）
+    // 注意只有真的遇到冲突条目才截断：空心跳（不带条目）的 prevLogIndex 可能远小于本地日志末尾
+    //（读请求的确认心跳用的就是快照边界），不能据它截断
+    int matched = 0;     // args->entries 里与本地日志一致、不需要改动的前缀长度
+    bool conflict = false;
+    while (matched < args->entries_size()) {
+      const raftRpcProctoc::LogEntry &entry = args->entries(matched);
+      if (entry.logindex() > getLastLogIndex()) {
+        break;  // 本地日志到此为止，其余条目直接追加
       }
+      const raftRpcProctoc::LogEntry &mine = m_logs[getSlicesIndexFromLogIndex(entry.logindex())];
+      if (mine.logterm() != entry.logterm()) {
+        conflict = true;  // 第一条冲突的条目
+        break;
+      }
+      // 同一下标、同一任期的日志，命令必然相同：一个任期里 leader 在每个下标只会产生一条日志
+      myAssert(mine.command() == entry.command(),
+               format("[func-AppendEntries-rf{%d}] 两节点 logIndex{%d}、term{%d} 相同，但 command 不同（来自 leader{%d}）",
+                      m_me, entry.logindex(), entry.logterm(), args->leaderid()));
+      ++matched;
+    }
+    if (conflict) {
+      // 第一条冲突条目的下标是 prevLogIndex + matched + 1：删掉它和它之后的全部本地日志
+      m_logs.resize(getSlicesIndexFromLogIndex(args->prevlogindex() + matched + 1));
+    }
+    for (int i = matched; i < args->entries_size(); ++i) {
+      m_logs.push_back(args->entries(i));
     }
 
-    // 错误写法like：  rf.shrinkLogsToIndex(args.PrevLogIndex)
-    // rf.logs = append(rf.logs, args.Entries...)
-    // 因为可能会收到过期的log！！！ 因此这里是大于等于
-    myAssert(
-        getLastLogIndex() >= args->prevlogindex() + args->entries_size(),
-        format("[func-AppendEntries1-rf{%d}]rf.getLastLogIndex(){%d} != args.PrevLogIndex{%d}+len(args.Entries){%d}",
-               m_me, getLastLogIndex(), args->prevlogindex(), args->entries_size()));
+    // 带来了条目就一定处理到最后一条：冲突的旧条目已删除，新条目已追加
+    myAssert(args->entries_size() == 0 || getLastLogIndex() == args->prevlogindex() + args->entries_size(),
+             format("[func-AppendEntries1-rf{%d}] rf.getLastLogIndex(){%d} != args.PrevLogIndex{%d}+len(args.Entries){%d}",
+                    m_me, getLastLogIndex(), args->prevlogindex(), args->entries_size()));
     // if len(args.Entries) > 0 {
     //	fmt.Printf("[func-AppendEntries  rf:{%v}] ] : args.term:%v, rf.term:%v  ,rf.logs的长度：%v\n", rf.me, args.Term,
     // rf.currentTerm, len(rf.logs))
     // }
     if (args->leadercommit() > m_commitIndex) {
-      m_commitIndex = std::min(args->leadercommit(), getLastLogIndex());
+      // 提交点最多推进到本次日志匹配检查覆盖到的位置（prevLogIndex + 本次条数），且只前进不后退。
+      // 不能用 getLastLogIndex() 当上限：本地日志可能比 leader 的长——上一任 leader 没提交成功的残留条目，
+      // 或者本次 AE 之后才对得上的条目，它们的下标虽然 ≤ 本地最后一条，但 leader 并没有通过这一条消息确认过它们。
+      //（原实现用 getLastLogIndex()：读请求的确认心跳 prevLogIndex 是快照边界，leaderCommit 却可能很靠前，
+      //  follower 只要还留着旧任期的残留条目，提交点就会越过它们，把没提交过的写入应用进状态机）
+      m_commitIndex =
+          std::max(m_commitIndex, std::min(args->leadercommit(), args->prevlogindex() + args->entries_size()));
       m_commitCv.notify_all();  // 立即唤醒 applier
-      // 这个地方不能无脑跟上getLastLogIndex()，因为可能存在args->leadercommit()落后于 getLastLogIndex()的情况
     }
 
     // 领导会一次发送完所有的日志
