@@ -19,7 +19,8 @@ class RpcProvider {
   void NotifyService(google::protobuf::Service *service);
 
   // 启动rpc服务节点，开始提供rpc远程网络调用服务
-  void Run(int nodeIndex, short port);
+  // configFileName：节点信息文件，本节点的 ip/port 在监听建立之后追加到这个文件里（默认 test.conf）
+  void Run(int nodeIndex, short port, const std::string &configFileName = "test.conf");
 
  private:
   // 组合EventLoop
@@ -33,6 +34,9 @@ class RpcProvider {
   };
   // 存储注册成功的服务对象和其服务方法的所有信息
   std::unordered_map<std::string, ServiceInfo> m_serviceMap;
+
+  // 把 node<index>ip / node<index>port 两行追加到节点信息文件
+  static void AppendNodeInfo(const std::string &configFileName, int nodeIndex, const std::string &ip, short port);
 
   // 新的socket连接回调
   void OnConnection(const muduo::net::TcpConnectionPtr &);

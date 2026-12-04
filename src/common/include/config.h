@@ -28,6 +28,10 @@ const int MaxEntriesPerAppendEntries = 256;
 // 原实现 recv 无限期阻塞，对端 STOP/卡死时调用线程永久挂起（分区模拟实测死锁）
 const int RpcRecvTimeoutMs = 1000;
 
+// RPC 建连超时（毫秒）：阻塞 connect 在 SYN 被丢弃（对端不回包）时要等内核重试完才返回（约 2 分钟），
+// 期间调用线程一直卡在 channel 的串行锁上
+const int RpcConnectTimeoutMs = 1000;
+
 // 协程相关设置
 
 const int FIBER_THREAD_NUM = 1;              // 协程库中线程池大小

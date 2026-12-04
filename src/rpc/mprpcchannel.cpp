@@ -1,6 +1,8 @@
 #include "mprpcchannel.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cerrno>
@@ -30,6 +32,51 @@ bool RecvAll(int fd, char *buf, size_t n) {
     got += static_cast<size_t>(r);
   }
   return true;
+}
+
+// 带超时的连接：非阻塞 connect + poll 等可写 + SO_ERROR 判定成败，返回时 fd 已恢复原来的阻塞属性。
+// *errOut 是失败原因（errno 值；超时为 ETIMEDOUT）
+bool ConnectWithTimeout(int fd, const struct sockaddr* addr, socklen_t addrlen, int timeoutMs, int* errOut) {
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    *errOut = errno;
+    return false;
+  }
+  bool ok = true;
+  if (connect(fd, addr, addrlen) != 0) {
+    if (errno != EINPROGRESS) {
+      ok = false;
+      *errOut = errno;
+    } else {
+      struct pollfd pfd = {};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      int ret;
+      do {
+        ret = poll(&pfd, 1, timeoutMs);
+      } while (ret < 0 && errno == EINTR);
+      if (ret == 0) {
+        ok = false;
+        *errOut = ETIMEDOUT;
+      } else if (ret < 0) {
+        ok = false;
+        *errOut = errno;
+      } else {
+        int soError = 0;
+        socklen_t len = sizeof(soError);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) < 0) {
+          soError = errno;
+        }
+        if (soError != 0) {
+          ok = false;
+          *errOut = soError;
+        }
+      }
+    }
+  }
+  // 恢复阻塞模式：之后的 send/recv 由 SO_SNDTIMEO/SO_RCVTIMEO 约束时长
+  fcntl(fd, F_SETFL, flags);
+  return ok;
 }
 
 }  // namespace
@@ -199,11 +246,12 @@ bool MprpcChannel::newConnect(const char* ip, uint16_t port, string* errMsg) {
   server_addr.sin_family = AF_INET;
   server_addr.sin_port = htons(port);
   server_addr.sin_addr.s_addr = inet_addr(ip);
-  // 连接rpc服务节点
-  if (-1 == connect(clientfd, (struct sockaddr*)&server_addr, sizeof(server_addr))) {
+  // 连接rpc服务节点（带超时，不用阻塞 connect）
+  int err = 0;
+  if (!ConnectWithTimeout(clientfd, (struct sockaddr*)&server_addr, sizeof(server_addr), RpcConnectTimeoutMs, &err)) {
     close(clientfd);
     char errtxt[512] = {0};
-    sprintf(errtxt, "connect fail! errno:%d", errno);
+    sprintf(errtxt, "connect fail! errno:%d", err);
     m_clientFd = -1;
     *errMsg = errtxt;
     return false;
@@ -213,16 +261,11 @@ bool MprpcChannel::newConnect(const char* ip, uint16_t port, string* errMsg) {
 }
 
 MprpcChannel::MprpcChannel(string ip, short port, bool connectNow) : m_ip(ip), m_port(port), m_clientFd(-1) {
-  // 使用tcp编程，完成rpc方法的远程调用，使用的是短连接，因此每次都要重新连接上去，待改成长连接。
-  // 没有连接或者连接已经断开，那么就要重新连接呢,会一直不断地重试
-  // 读取配置文件rpcserver的信息
-  // std::string ip = MprpcApplication::GetInstance().GetConfig().Load("rpcserverip");
-  // uint16_t port = atoi(MprpcApplication::GetInstance().GetConfig().Load("rpcserverport").c_str());
-  // rpc调用方想调用service_name的method_name服务，需要查询zk上该服务所在的host信息
-  //  /UserServiceRpc/Login
+  // connectNow=false：延迟连接，第一次 CallMethod 时才建连（raft 节点间用这种）；
+  // connectNow=true：构造时就尝试连接，最多试 4 次，都失败了也照常构造，之后调用时再重连
   if (!connectNow) {
     return;
-  }  //可以允许延迟连接
+  }
   std::string errMsg;
   auto rt = newConnect(ip.c_str(), port, &errMsg);
   int tryCount = 3;

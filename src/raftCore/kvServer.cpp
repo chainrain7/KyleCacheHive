@@ -2,7 +2,54 @@
 
 #include <rpcprovider.h>
 
+#include <chrono>
+#include <cstdlib>
+#include <unistd.h>
+
 #include "mprpcconfig.h"
+
+namespace {
+
+// 等节点信息文件里出现全部 nodeNum 个节点的 ip/port，返回按节点号排列的地址表。
+// 各节点在 RPC 监听建立之后才把自己的地址追加进这个文件（RpcProvider::Run），所以文件齐全就意味着
+// 所有节点都已经能接受连接。原实现是启动后固定 sleep(6) 再连、再 sleep(n-me) 才启动 raft：
+// 既把每次启动拖慢 6~8 秒，又只是估算而不是保证。
+// 超时仍等不齐直接退出进程：拿不到完整的节点表，raft 节点没有法定人数，启动了也无法工作
+std::vector<std::pair<std::string, short>> WaitForClusterConfig(const std::string &configFileName, int nodeNum,
+                                                               int timeoutMs) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  std::vector<std::pair<std::string, short>> ipPortVt;
+  while (true) {
+    ipPortVt.clear();
+    MprpcConfig config;
+    config.LoadConfigFile(configFileName.c_str());
+    bool complete = true;
+    for (int i = 0; i < nodeNum; ++i) {
+      const std::string node = "node" + std::to_string(i);
+      const std::string ip = config.Load(node + "ip");
+      const std::string portStr = config.Load(node + "port");
+      if (ip.empty() || portStr.empty()) {
+        complete = false;
+        break;
+      }
+      ipPortVt.emplace_back(ip, static_cast<short>(atoi(portStr.c_str())));
+    }
+    if (complete) {
+      return ipPortVt;
+    }
+    if (std::chrono::steady_clock::now() > deadline) {
+      std::cout << "等了 " << timeoutMs / 1000 << " 秒，" << configFileName << " 里仍然只有 " << ipPortVt.size() << "/"
+                << nodeNum << " 个节点的地址，节点无法启动" << std::endl;
+      exit(EXIT_FAILURE);
+    }
+    usleep(20 * 1000);
+  }
+}
+
+// 等待全部节点地址的超时时间
+constexpr int kStartupWaitMs = 30 * 1000;
+
+}  // namespace
 
 void KvServer::DprintfKVDB() {
   if (!Debug) {
@@ -326,7 +373,7 @@ void KvServer::Get(google::protobuf::RpcController *controller, const ::raftKVRp
   done->Run();
 }
 
-KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port)
+KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port, int nodeNum)
     : m_skipList(kSkipListMaxLevel, 0.25) {
   std::shared_ptr<Persister> persister = std::make_shared<Persister>(me);
 
@@ -338,51 +385,40 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
   m_raftNode = std::make_shared<Raft>();
   ////////////////clerk层面 kvserver开启rpc接受功能
   //    同时raft与raft节点之间也要开启rpc功能，因此有两个注册
-  std::thread t([this, port]() -> void {
+  std::thread t([this, port, nodeInforFileName]() -> void {
     // provider是一个rpc网络服务对象。把UserService对象发布到rpc节点上
     RpcProvider provider;
     provider.NotifyService(this);
     provider.NotifyService(
         this->m_raftNode.get());  // todo：这里获取了原始指针，后面检查一下有没有泄露的问题 或者 shareptr释放的问题
     // 启动一个rpc服务发布节点   Run以后，进程进入阻塞状态，等待远程的rpc调用请求
-    provider.Run(m_me, port);
+    // 监听建立之后才会把本节点地址追加进 nodeInforFileName
+    provider.Run(m_me, port, nodeInforFileName);
   });
   t.detach();
 
-  ////开启rpc远程调用能力，需要注意必须要保证所有节点都开启rpc接受功能之后才能开启rpc远程调用能力
-  ////这里使用睡眠来保证
-  std::cout << "raftServer node:" << m_me << " start to sleep to wait all ohter raftnode start!!!!" << std::endl;
-  sleep(6);
-  std::cout << "raftServer node:" << m_me << " wake up!!!! start to connect other raftnode" << std::endl;
-  //获取所有raft节点ip、port ，并进行连接  ,要排除自己
-  MprpcConfig config;
-  config.LoadConfigFile(nodeInforFileName.c_str());
-  std::vector<std::pair<std::string, short> > ipPortVt;
-  for (int i = 0; i < INT_MAX - 1; ++i) {
-    std::string node = "node" + std::to_string(i);
-
-    std::string nodeIp = config.Load(node + "ip");
-    std::string nodePortStr = config.Load(node + "port");
-    if (nodeIp.empty()) {
-      break;
-    }
-    ipPortVt.emplace_back(nodeIp, atoi(nodePortStr.c_str()));  //沒有atos方法，可以考慮自己实现
+  //开启rpc远程调用能力。等节点信息文件里出现全部节点的地址（含本节点自己的）再往下走，
+  //此时所有节点都已在监听
+  std::cout << "raftServer node:" << m_me << " waiting for all " << nodeNum << " nodes to register" << std::endl;
+  const std::vector<std::pair<std::string, short>> ipPortVt =
+      WaitForClusterConfig(nodeInforFileName, nodeNum, kStartupWaitMs);
+  if (m_me < 0 || m_me >= static_cast<int>(ipPortVt.size())) {
+    std::cout << "节点号 " << m_me << " 超出集群范围（节点信息文件里共 " << ipPortVt.size() << " 个节点）" << std::endl;
+    exit(EXIT_FAILURE);
   }
+  std::cout << "raftServer node:" << m_me << " all " << nodeNum << " nodes registered, start raft" << std::endl;
+
   std::vector<std::shared_ptr<RaftRpcUtil> > servers;
-  //进行连接
-  for (int i = 0; i < ipPortVt.size(); ++i) {
+  //为其他每个节点创建 RPC 客户端（下标 = 节点号，自己那一格留空）
+  for (int i = 0; i < static_cast<int>(ipPortVt.size()); ++i) {
     if (i == m_me) {
       servers.push_back(nullptr);
       continue;
     }
-    std::string otherNodeIp = ipPortVt[i].first;
-    short otherNodePort = ipPortVt[i].second;
-    auto *rpc = new RaftRpcUtil(otherNodeIp, otherNodePort);
-    servers.push_back(std::shared_ptr<RaftRpcUtil>(rpc));
-
-    std::cout << "node" << m_me << " 连接node" << i << "success!" << std::endl;
+    // 延迟连接：第一次调用时才建连。此刻对端已经在监听；即使没就绪也只是那一次 RPC 失败，raft 会重试
+    servers.push_back(std::make_shared<RaftRpcUtil>(ipPortVt[i].first, ipPortVt[i].second));
   }
-  sleep(ipPortVt.size() - me);  //等待所有节点相互连接成功，再启动raft
+  // 监听建立到 init() 完成之间到达的 raft RPC 由 Raft 的 handler 以"未就绪"应答，不依赖各节点启动顺序
   m_raftNode->init(servers, m_me, persister, applyChan);
   // kv的server直接与raft通信，但kv不直接与raft通信，所以需要把ApplyMsg的chan传递下去用于通信，两者的persist也是共用的
 

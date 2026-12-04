@@ -16,7 +16,6 @@ json   protobuf
 */
 // 这里是框架提供给外部使用的，可以发布rpc方法的函数接口
 // 只是简单的把服务描述符和方法描述符全部保存在本地而已
-// todo 待修改 要把本机开启的ip和端口写在文件里面
 void RpcProvider::NotifyService(google::protobuf::Service *service) {
   ServiceInfo service_info;
 
@@ -39,38 +38,40 @@ void RpcProvider::NotifyService(google::protobuf::Service *service) {
   m_serviceMap.insert({service_name, service_info});
 }
 
-// 启动rpc服务节点，开始提供rpc远程网络调用服务
-void RpcProvider::Run(int nodeIndex, short port) {
-  //获取可用ip
-  char *ipC;
-  char hname[128];
-  struct hostent *hent;
-  gethostname(hname, sizeof(hname));
-  hent = gethostbyname(hname);
-  for (int i = 0; hent->h_addr_list[i]; i++) {
-    ipC = inet_ntoa(*(struct in_addr *)(hent->h_addr_list[i]));  // IP地址
+// 取本机的 IPv4 地址：hostname 解析出来的最后一个地址；解析不出来时退回环回地址
+//（原实现直接解引用 gethostbyname 的返回值，解析失败时进程崩溃）
+static std::string GetLocalIp() {
+  char hname[128] = {0};
+  if (gethostname(hname, sizeof(hname)) != 0) {
+    return "127.0.0.1";
   }
-  std::string ip = std::string(ipC);
-  //    // 获取端口
-  //    if(getReleasePort(port)) //在port的基础上获取一个可用的port，不知道为何没有效果
-  //    {
-  //        std::cout << "可用的端口号为：" << port << std::endl;
-  //    }
-  //    else
-  //    {
-  //        std::cout << "获取可用端口号失败！" << std::endl;
-  //    }
-  //写入文件 "test.conf"
-  std::string node = "node" + std::to_string(nodeIndex);
-  std::ofstream outfile;
-  outfile.open("test.conf", std::ios::app);  //打开文件并追加写入
+  struct hostent *hent = gethostbyname(hname);
+  if (hent == nullptr || hent->h_addr_list[0] == nullptr) {
+    return "127.0.0.1";
+  }
+  std::string ip = "127.0.0.1";
+  for (int i = 0; hent->h_addr_list[i]; i++) {
+    ip = inet_ntoa(*reinterpret_cast<struct in_addr *>(hent->h_addr_list[i]));
+  }
+  return ip;
+}
+
+void RpcProvider::AppendNodeInfo(const std::string &configFileName, int nodeIndex, const std::string &ip, short port) {
+  const std::string node = "node" + std::to_string(nodeIndex);
+  std::ofstream outfile(configFileName, std::ios::app);  //打开文件并追加写入
   if (!outfile.is_open()) {
-    std::cout << "打开文件失败！" << std::endl;
+    std::cout << "打开节点信息文件失败：" << configFileName << std::endl;
     exit(EXIT_FAILURE);
   }
-  outfile << node + "ip=" + ip << std::endl;
-  outfile << node + "port=" + std::to_string(port) << std::endl;
+  // 两行拼成一次写出：追加模式下单次 write 不会被其他节点的追加穿插，读的一方不会看到行内残缺的内容
+  outfile << node << "ip=" << ip << "\n" << node << "port=" << port << "\n";
   outfile.close();
+}
+
+// 启动rpc服务节点，开始提供rpc远程网络调用服务
+void RpcProvider::Run(int nodeIndex, short port, const std::string &configFileName) {
+  //获取可用ip
+  std::string ip = GetLocalIp();
 
   //创建服务器
   muduo::net::InetAddress address(ip, port);
@@ -96,6 +97,11 @@ void RpcProvider::Run(int nodeIndex, short port) {
 
   // 启动网络服务
   m_muduo_server->start();
+  // start() 在 loop 线程里同步完成 bind + listen，此时端口已经在监听，再把本节点地址公布到节点信息文件：
+  // 其他节点以"文件里出现全部节点地址"作为启动信号，看到这一项时来连接一定不会被拒绝。
+  //（原实现在创建监听之前写文件，节点之间只能靠启动后固定 sleep 来错开）
+  AppendNodeInfo(configFileName, nodeIndex, ip, port);
+
   m_eventLoop.loop();
   /*
   这段代码是在启动网络服务和事件循环，其中server是一个TcpServer对象，m_eventLoop是一个EventLoop对象。

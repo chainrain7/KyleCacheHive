@@ -5,7 +5,7 @@
 #       WORK 请指向原生 Linux 文件系统上的目录（跨系统挂载盘上新编译的二进制偶发 exec 失败，而且慢）。
 # 可配置：BIN=可执行文件目录（默认 <仓库>/bin）   WORK=运行目录（默认 ~/kvcachehive-regress）
 # 判读：每个用例末尾会打印结论行；出现 FAIL / FAILED / SAME(...)=False 即为回归。脚本结尾自动扫描
-#       全程输出里的失败标记并决定退出码：0 = 通过，1 = 出现失败标记
+#       全程输出里的失败标记（FAIL、!!!、SAME(...)=False、各类计数非 0 等）并决定退出码：0 = 通过，1 = 出现失败标记
 #
 #   t1 小快照(>=1KB)  t2 大快照(>=50KB)  t3 超大快照(>=200KB，验证分帧)
 #        —— 三组流程相同：kill -9 当前 leader（验证故障转移）-> 持续纯写直到快照达到目标大小 -> 重启全集群 -> 旧 leader 应追上
@@ -29,6 +29,21 @@ START() { setsid ./raftCoreRun -n 3 -f test.conf > "$1" 2>&1 < /dev/null & }
 STATE() { for n in 0 1 2; do python3 "$SCRIPT_DIR/readstate.py" persist$n.txt; done; }
 SAME() { python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --same; }
 LEADER_ID() { python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --leader | cut -d= -f2; }
+# 等集群就绪：选出 leader（三节点持久化状态里 term 相同、且投给同一个节点，见 readstate.py --leader）之后再留 1 秒，
+# 给首次心跳和 no-op 提交。最多等 30 秒，超时打印失败标记。就绪后 leader 的节点号放在全局变量 LEADER 里。
+#（原来是固定 sleep 14：节点启动靠 sleep(6)+sleep(n-me) 错开；现在改为配置文件就绪协议，启动约 1 秒）
+WAIT_READY() {
+  local i
+  LEADER=""
+  for i in $(seq 1 60); do
+    LEADER=$(LEADER_ID)
+    case "$LEADER" in 0|1|2) sleep 1; echo "集群就绪，leader=node$LEADER"; return 0;; esac
+    sleep 0.5
+  done
+  echo "!!! 30 秒内集群没有选出 leader（readstate.py --leader 返回 ${LEADER:-空}）"
+  LEADER=""
+  return 1
+}
 PID_OF() { pgrep -x raftCoreRun | sort -n | sed -n "$(( $1 + 2 ))p"; }   # 节点号 -> pid（第 1 个是父进程）
 RSS_ALL() { for n in 0 1 2; do printf "%s " "$(ps -o rss= -p "$(PID_OF "$n")" 2>/dev/null | tr -d ' ')"; done; }
 # 持续纯写，直到给定节点的快照都达到目标字节数（写入速率随磁盘 fsync 延迟波动，所以不能按固定时长触发快照）
@@ -79,8 +94,7 @@ t1|t2|t3)
   echo "########## $t: kill -9 leader -> 持续写入直到快照 >= $TARGET 字节 -> 重启全集群 -> 旧 leader 应追上"
   FRESH
   START $WORK/fix_${t}a.log
-  sleep 14
-  LEADER=$(LEADER_ID)
+  WAIT_READY || { STOP_ALL; continue; }
   SURV=""
   for n in 0 1 2; do [ "$n" != "$LEADER" ] && SURV="$SURV $n"; done
   echo "当前 leader=node$LEADER（本次就杀它，顺带验证 leader 故障转移）；存活节点:$SURV"
@@ -93,8 +107,8 @@ t1|t2|t3)
   STOP_ALL
   sleep 1
   START $WORK/fix_${t}b.log
-  sleep 14
-  echo "--- 重启 14s 后三个节点（被杀的是 node$LEADER）："
+  WAIT_READY || { STOP_ALL; continue; }
+  echo "--- 重启就绪后三个节点（被杀的是 node$LEADER）："
   STATE
   SAME
   echo "--- 再写 10 个 key，1s 后（验证快照之后的日志复制也恢复了）："
@@ -111,8 +125,7 @@ t4)
   echo "########## t4: 分区愈合（kill -STOP 冻结 leader -> 持续写入直到触发快照 -> 解冻 -> 旧 leader 应退位并追上）"
   FRESH
   START $WORK/fix_t4.log
-  sleep 14
-  LEADER=$(LEADER_ID)
+  WAIT_READY || { STOP_ALL; continue; }
   SURV=""
   for n in 0 1 2; do [ "$n" != "$LEADER" ] && SURV="$SURV $n"; done
   timeout 20 ./kvRecoverTest put -f test.conf > /dev/null
@@ -138,7 +151,7 @@ t5)
   echo "########## t5: 常规回归（callerMain 500 轮写读校验 / 混合压测 / 崩溃恢复）"
   FRESH
   START $WORK/fix_t5a.log
-  sleep 14
+  WAIT_READY || { STOP_ALL; continue; }
   timeout 90 ./callerMain > $WORK/fix_t5_caller.log 2>&1
   CALLER_EXIT=$?
   echo "callerMain exit=$CALLER_EXIT $(grep -o '\[CALLER\] [A-Za-z]* ([0-9]*/[0-9]*' $WORK/fix_t5_caller.log)"
@@ -151,7 +164,7 @@ t5)
   STOP_ALL
   sleep 1
   START $WORK/fix_t5b.log
-  sleep 14
+  WAIT_READY || { STOP_ALL; continue; }
   timeout 20 ./kvRecoverTest get -f test.conf | tail -1
   echo "assert_or_exit=$(grep -c '^Error' $WORK/fix_t5a.log $WORK/fix_t5b.log | tr '\n' ' ')"
   EXPECT_ALIVE
@@ -161,8 +174,7 @@ t6)
   echo "########## t6: leader 故障转移耗时（单线程压测进行到第 3 秒时 kill -9 leader）"
   FRESH
   START $WORK/fix_t6.log
-  sleep 14
-  LEADER=$(LEADER_ID)
+  WAIT_READY || { STOP_ALL; continue; }
   echo "当前 leader=node$LEADER"
   ./benchMain -t 1 -d 8 -g 0 -k 50 -f test.conf > $WORK/fix_t6_bench.log 2>&1 &
   BPID=$!
@@ -179,7 +191,7 @@ t7)
   echo "########## t7: 大值回归（1KB / 64KB / 300KB 的值 put + get）"
   FRESH
   START $WORK/fix_t7.log
-  sleep 14
+  WAIT_READY || { STOP_ALL; continue; }
   timeout 60 ./kvBigValueTest -f test.conf > $WORK/fix_t7_client.log 2>&1
   BIG_EXIT=$?
   echo "exit=$BIG_EXIT"
@@ -208,7 +220,7 @@ t9)
   echo "########## t9: 内存泄漏检查（15s 纯读压测，结束后等 10s 确认线程排空再采样三个节点的 RSS，单位 KB）"
   FRESH
   START $WORK/fix_t9.log
-  sleep 14
+  WAIT_READY || { STOP_ALL; continue; }
   ./benchMain -t 1 -d 3 -g 100 -k 100 -f test.conf > /dev/null   # 预热
   R0=$(RSS_ALL)
   line=$(./benchMain -t 4 -d 15 -g 100 -k 100 -f test.conf | grep RESULT)
@@ -235,7 +247,7 @@ echo done
 
 # 结尾扫描全程输出里的失败标记并决定退出码：0 = 通过，1 = 出现失败标记（见头注释判读一节）
 sleep 1   # 等 tee 把缓冲写完
-MARK='FAIL|!!!|SAME\([A-Za-z]+\)=False|parse_error=[1-9]|rpc_fail_lines=[1-9]|assert_or_exit=[1-9]|assert_or_exit=.*\.log:[1-9]|fail=[1-9]|alive=[0-3]([^0-9]|$)|exit=[1-9]'
+MARK='FAIL|!!!|READSTATE_ERROR|SAME\([A-Za-z]+\)=False|parse_error=[1-9]|rpc_fail_lines=[1-9]|assert_or_exit=[1-9]|assert_or_exit=.*\.log:[1-9]|fail=[1-9]|alive=[0-3]([^0-9]|$)|exit=[1-9]'
 FAILS=$(grep -nE "$MARK" "$OUT_LOG")
 if [ -n "$FAILS" ]; then
   echo "$FAILS"

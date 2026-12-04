@@ -54,7 +54,9 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
  public:
   KvServer() = delete;
 
-  KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port);
+  // nodeNum：集群节点总数。节点以"节点信息文件里出现全部 nodeNum 个节点的地址"作为启动信号
+  //（各节点在 RPC 监听建立之后才往文件里追加自己的地址，见 RpcProvider::Run）
+  KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port, int nodeNum);
 
   void StartKVServer();
 

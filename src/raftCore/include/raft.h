@@ -70,6 +70,10 @@ class Raft : public raftRpcProctoc::raftRpc {
   // 普通 int 属于数据竞争；取值仍用上面 enum 的常量，写入点都在 m_mtx 内
   std::atomic<int> m_status{Follower};
 
+  // init() 是否已恢复出持久化状态。RPC 监听先于 init() 建立，监听到 init() 完成之间到达的 raft RPC
+  // 会访问到还没初始化的成员；三个 RPC handler 入口先看这个标志，未就绪时回一个对方会忽略的应答
+  std::atomic<bool> m_initialized{false};
+
   std::shared_ptr<LockQueue<ApplyMsg>> applyChan;  // client从这里取日志（2B），client与raft通信的接口
   // ApplyMsgQueue chan ApplyMsg // raft内部使用的chan，applyChan是用于和服务层交互，最后好像没用上
 

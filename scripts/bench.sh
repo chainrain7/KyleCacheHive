@@ -21,7 +21,16 @@ sleep 1
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" .
 rm -f persist*.txt test.conf
 setsid ./raftCoreRun -n 3 -f test.conf > bench_cluster.log 2>&1 < /dev/null &
-sleep 14
+# 等集群选出 leader 再开始压测（判据同 regress.sh 的 WAIT_READY：三节点 term 相同且投给同一个节点），最多等 30 秒。
+# 原来是固定 sleep 14；节点启动改成配置文件就绪协议之后约 1 秒可用，不必再等那么久
+READY=""
+for i in $(seq 1 60); do
+  L=$(python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --leader 2>/dev/null | cut -d= -f2)
+  case "$L" in 0|1|2) READY=1; break;; esac
+  sleep 0.5
+done
+if [ -z "$READY" ]; then echo "!!! 30 秒内集群没有选出 leader，压测结果不可信"; fi
+sleep 1
 
 echo "===== 预热：把 100 个 key 写成有值 ====="
 ./benchMain -t 4 -d 3 -g 0 -k 100 -f test.conf | grep RESULT

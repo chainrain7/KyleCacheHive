@@ -4,8 +4,11 @@ import sys
 
 # 解析 persist{me}.txt：[8B 小端 raftstate 长度][raftstate][snapshot]
 # raftstate 是 boost text archive，token[5..8] = term / votedFor / snapIdx / snapTerm，token[11] = 日志条数
+# 文件不存在或内容还没写够 8 字节时抛 ValueError（集群刚启动时轮询会遇到），由下面的统一出口处理
 def parse(path):
     f = open(path, "rb").read()
+    if len(f) < 8:
+        raise ValueError("%s 不存在完整的长度头（%d 字节），文件可能还没写出" % (path, len(f)))
     n = struct.unpack("<Q", f[:8])[0]
     t = f[8:8 + n].decode(errors="replace").split()
     return {"term": t[5], "votedFor": t[6], "snapIdx": t[7], "snapTerm": t[8], "nlogs": t[11],
@@ -14,7 +17,16 @@ def parse(path):
 
 args = sys.argv[1:]
 paths = [a for a in args if a.endswith(".txt")]
-rows = [parse(p) for p in paths]
+try:
+    rows = [parse(p) for p in paths]
+except (OSError, ValueError, IndexError) as e:
+    # --leader 用于启动阶段的轮询：文件还没写出时按"未知"处理，让调用方继续等；
+    # 其他模式解析不了就是真问题，打印错误标记（regress.sh 结尾会扫描 READSTATE_ERROR）并以非 0 退出
+    if "--leader" in args:
+        print("LEADER=unknown")
+        sys.exit(0)
+    print("READSTATE_ERROR %s" % e)
+    sys.exit(3)
 if "--leader" in args:
     votes = set(r["votedFor"] for r in rows)
     terms = set(r["term"] for r in rows)

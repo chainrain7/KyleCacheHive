@@ -56,12 +56,13 @@ int main(int argc, char **argv) {
 
       // maxRaftState=1MB（快照阈值为其 1/10=100KB）。原教学演示值 500B 会让
       // 几乎每条写都触发"全表序列化+fsync+rename"的全量快照，写路径被快照 IO 主导
-      auto kvServer = new KvServer(i, 1024 * 1024, configFileName, port);
+      // nodeNum 一并传给节点：节点以"配置文件里出现全部 nodeNum 个地址"作为启动信号，不再靠固定 sleep 错开
+      auto kvServer = new KvServer(i, 1024 * 1024, configFileName, port, nodeNum);
       pause();  // 子进程进入等待状态，不会执行 return 语句
     } else if (pid > 0) {
       // 如果是父进程
       // 父进程的代码
-      sleep(1);
+      //（原来在这里 sleep(1)：等下一个节点启动；节点就绪现在由配置文件协议保证，不再需要）
     } else {
       // 如果创建进程失败
       std::cerr << "Failed to create child process." << std::endl;

@@ -6,6 +6,12 @@
 #include "util.h"
 
 void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpcProctoc::AppendEntriesReply* reply) {
+  if (!m_initialized.load(std::memory_order_acquire)) {
+    // init() 还没恢复出持久化状态，term 和日志都是未定义值，不能按正常流程处理。
+    // 回"连接异常"应答：leader 忽略这一条（见 sendAppendEntries），下个心跳重试
+    reply->set_appstate(Disconnected);
+    return;
+  }
   std::lock_guard<std::mutex> locker(m_mtx);
   reply->set_appstate(AppNormal);  // 能接收到代表网络是正常的
   // Your code here (2A, 2B).
@@ -366,6 +372,11 @@ void Raft::GetState(int* term, bool* isLeader) {
 
 void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
                            raftRpcProctoc::InstallSnapshotResponse* reply) {
+  if (!m_initialized.load(std::memory_order_acquire)) {
+    // 尚未就绪（含义同 AppendEntries1）：回 term=0，leader 一侧不会因为任期更小的应答推进任何状态
+    reply->set_term(0);
+    return;
+  }
   m_mtx.lock();
   DEFER { m_mtx.unlock(); };
   if (args->term() < m_currentTerm) {
@@ -673,6 +684,12 @@ void Raft::persistSnapshot(const std::string& snapshot) {
 }
 
 void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProctoc::RequestVoteReply* reply) {
+  if (!m_initialized.load(std::memory_order_acquire)) {
+    // 尚未就绪（含义同 AppendEntries1）：回 term=0 并拒绝，候选人把任期更小的应答直接丢弃（见 sendRequestVote）
+    reply->set_term(0);
+    reply->set_votegranted(false);
+    return;
+  }
   std::lock_guard<std::mutex> lg(m_mtx);
 
   // Your code here (2A, 2B).
@@ -1239,6 +1256,9 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
           m_currentTerm, m_lastSnapshotIncludeIndex, m_lastSnapshotIncludeTerm);
 
   m_mtx.unlock();
+
+  // 持久化状态已恢复、各成员均有定义，此后到达的 RPC 可以按正常流程处理
+  m_initialized.store(true, std::memory_order_release);
 
   m_ioManager = std::make_unique<monsoon::IOManager>(FIBER_THREAD_NUM, FIBER_USE_CALLER_THREAD);
 
