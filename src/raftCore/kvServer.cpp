@@ -326,7 +326,8 @@ void KvServer::Get(google::protobuf::RpcController *controller, const ::raftKVRp
   done->Run();
 }
 
-KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port) : m_skipList(6) {
+KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port)
+    : m_skipList(kSkipListMaxLevel, 0.25) {
   std::shared_ptr<Persister> persister = std::make_shared<Persister>(me);
 
   m_me = me;

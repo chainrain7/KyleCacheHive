@@ -1,6 +1,6 @@
 // skiplist.h: 跳表 KV 存储引擎（Raft 状态机的底层存储）
-// 单表共享锁 + thread_local 随机层数引擎 + boost text archive 快照序列化
-//
+// 整表一把读写锁（读共享 / 写独占）+ thread_local 随机层数引擎 + boost text archive 快照序列化
+// 层数概率 p 可配（默认 0.25，同 Redis / LevelDB）：每多升一层的概率是 p。
 
 #ifndef SKIPLIST_H
 #define SKIPLIST_H
@@ -103,7 +103,9 @@ class SkipListDump {
 template <typename K, typename V>
 class SkipList {
  public:
-  SkipList(int);
+  // max_level 是层数上限，必须与 p 配套：第 i 层平均只有 n * p^i 个节点，
+  // n 超过 (1/p)^max_level 之后最上层会退化成长链表。p=0.25 时取 16 可支撑千万级元素
+  SkipList(int max_level, double p = 0.25);
   ~SkipList();
   int get_random_level();
   Node<K, V> *create_node(K, V, int);
@@ -114,8 +116,6 @@ class SkipList {
   void insert_set_element(K &, V &);
   std::string dump_file();
   void load_file(const std::string &dumpStr);
-  //递归删除节点
-  void clear(Node<K, V> *);
   int size();
 
  private:
@@ -125,6 +125,9 @@ class SkipList {
  private:
   // Maximum level of the skip list
   int _max_level;
+
+  // 层数概率：节点每多升一层的概率（0 < p < 1）
+  double _p;
 
   // current level of skip list
   int _skip_list_level;
@@ -248,8 +251,9 @@ void SkipList<K, V>::display_list() {
   }
 }
 
-// todo 对dump 和 load 后面可能要考虑加锁的问题
 // Dump data in memory to file
+// 加锁约定：dump_file / search_element / size 持共享锁；insert / delete 持独占锁；
+// load_file 不加外层锁（内部逐条 insert_element 已独占加锁，shared_mutex 不可重入）
 template <typename K, typename V>
 std::string SkipList<K, V>::dump_file() {
   std::shared_lock<std::shared_mutex> lock(_mtx);
@@ -450,8 +454,9 @@ void SkipListDump<K, V>::insert(const Node<K, V> &node) {
 
 // construct skip list
 template <typename K, typename V>
-SkipList<K, V>::SkipList(int max_level) {
+SkipList<K, V>::SkipList(int max_level, double p) {
   this->_max_level = max_level;
+  this->_p = (p > 0.0 && p < 1.0) ? p : 0.25;
   this->_skip_list_level = 0;
   this->_element_count = 0;
 
@@ -470,25 +475,22 @@ SkipList<K, V>::~SkipList() {
     _file_reader.close();
   }
 
-  //递归删除跳表链条
-  if (_header->forward[0] != nullptr) {
-    clear(_header->forward[0]);
+  // 沿第 0 层逐个删除。不能递归删除：递归深度等于节点数，元素一多就爆栈
+  Node<K, V> *cur = _header->forward[0];
+  while (cur != nullptr) {
+    Node<K, V> *next = cur->forward[0];
+    delete cur;
+    cur = next;
   }
-  delete (_header);
-}
-template <typename K, typename V>
-void SkipList<K, V>::clear(Node<K, V> *cur) {
-  if (cur->forward[0] != nullptr) {
-    clear(cur->forward[0]);
-  }
-  delete (cur);
+  delete _header;
 }
 
 template <typename K, typename V>
 int SkipList<K, V>::get_random_level() {
-  // rand() 未播种且非线程安全，改用 thread_local 引擎；p=1/2 的经典层数分布
+  // thread_local 引擎：rand() 未播种且非线程安全。层数分布：P(层数 >= i) = p^(i-1)，
+  // 查找的平均比较次数约 (1/p) * log_{1/p} n，p=0.25 时每层期望 4 次比较、层数增长最慢
   static thread_local std::mt19937 rng{std::random_device{}()};
-  std::uniform_int_distribution<int> dist(0, 1);
+  std::bernoulli_distribution dist(_p);
   int k = 1;
   while (dist(rng)) {
     k++;

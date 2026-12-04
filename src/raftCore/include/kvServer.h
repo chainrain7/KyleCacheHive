@@ -32,6 +32,8 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
 
   // Your definitions here.
   std::string m_serializedKVData;  // todo ： 序列化后的kv数据，理论上可以不用，但是目前没有找到特别好的替代方法
+  // 跳表层数上限 16，与层数概率 p=0.25 配套（原来上限只有 6：元素超过 4^6≈4096 个之后最上层退化成长链表）
+  static constexpr int kSkipListMaxLevel = 16;
   SkipList<std::string, std::string> m_skipList;
 
   // index(raft) -> chan  //？？？字段含义   waitApplyCh是一个map，键是int，值是Op类型的管道
