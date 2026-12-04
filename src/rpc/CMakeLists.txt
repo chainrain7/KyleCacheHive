@@ -7,6 +7,7 @@ set(src_rpc
         ${CMAKE_CURRENT_SOURCE_DIR}/handlerpool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rpcprovider.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rpcheader.pb.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/rprintfault.cpp
         CACHE INTERNAL "src/rpc 源文件列表")
 
 add_library(rpc_lib ${src_rpc} ${src_common})

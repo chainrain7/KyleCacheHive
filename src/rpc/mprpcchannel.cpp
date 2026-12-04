@@ -6,11 +6,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cerrno>
+#include <chrono>
 #include <string>
+#include <thread>
 #include "config.h"
 #include "mprpccontroller.h"
 #include "rpcheader.pb.h"
 #include "rpcframe.h"
+#include "rprintfault.h"
 #include "util.h"
 
 namespace {
@@ -91,6 +94,16 @@ bool ConnectWithTimeout(int fd, const struct sockaddr* addr, socklen_t addrlen, 
 void MprpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
                               google::protobuf::RpcController* controller, const google::protobuf::Message* request,
                               google::protobuf::Message* response, google::protobuf::Closure* done) {
+  // 故障注入（测试用；没设置 KVRAFT_FAULT_FILE 时这两步什么都不做）：发送方一侧的延迟 / 丢弃。
+  // 放在串行锁之前：被丢弃的请求不排在同一连接的在途请求后面，直接失败
+  const int faultDelayMs = rpcfault::DelayMsOut(m_port);
+  if (faultDelayMs > 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(faultDelayMs));
+  }
+  if (rpcfault::ShouldDropOut(m_port)) {
+    controller->SetFailed("dropped by fault injection (out)");
+    return;
+  }
   // 单连接串行化：整个 连接->发送->接收 过程持锁，防止并发调用同一 fd 导致帧交错
   std::lock_guard<std::mutex> callLock(m_callMtx);
   if (m_clientFd == -1) {
@@ -122,6 +135,8 @@ void MprpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
   rpcHeader.set_service_name(service_name);
   rpcHeader.set_method_name(method_name);
   rpcHeader.set_args_size(args_size);
+  // 告诉对端请求来自哪个节点（本进程的 RPC 监听端口，纯客户端为 0），故障注入的 in 规则按它匹配
+  rpcHeader.set_caller_port(static_cast<uint32_t>(rpcfault::LocalPort()));
 
   std::string rpc_header_str;
   if (!rpcHeader.SerializeToString(&rpc_header_str)) {

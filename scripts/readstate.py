@@ -17,6 +17,11 @@ def parse(path):
 
 args = sys.argv[1:]
 paths = [a for a in args if a.endswith(".txt")]
+# --live 0,2：只看这些节点的文件。有节点宕机时（如 t10 杀掉新 leader 之后）它的文件永远停在最旧的状态，
+# 旧文件和另一个节点的文件可能凑成"过半一致"，把已经死掉的节点误判成 leader
+if "--live" in args:
+    live = set(args[args.index("--live") + 1].split(","))
+    paths = [p for p in paths if p[len("persist"):-len(".txt")] in live]
 try:
     rows = [parse(p) for p in paths]
 except (OSError, ValueError, IndexError) as e:
@@ -28,9 +33,17 @@ except (OSError, ValueError, IndexError) as e:
     print("READSTATE_ERROR %s" % e)
     sys.exit(3)
 if "--leader" in args:
-    votes = set(r["votedFor"] for r in rows)
-    terms = set(r["term"] for r in rows)
-    print("LEADER=%s" % (votes.pop() if len(votes) == 1 and len(terms) == 1 else "unknown"))
+    # 参与判定的节点里过半数（不含 dead 节点时由 --live 指定）持久化状态里 term 相同、且投给同一个节点，
+    # 就认为它是 leader（刚当选时所有节点都投了它）
+    if not rows:
+        print("LEADER=unknown")
+        sys.exit(0)
+    need = len(rows) // 2 + 1
+    tally = {}
+    for r in rows:
+        tally[(r["term"], r["votedFor"])] = tally.get((r["term"], r["votedFor"]), 0) + 1
+    best = max(tally.items(), key=lambda kv: kv[1])
+    print("LEADER=%s" % (best[0][1] if best[1] >= need else "unknown"))
 elif "--atleast" in args:
     need = int(args[args.index("--atleast") + 1])
     idx = min(int(r["snapIdx"]) for r in rows)

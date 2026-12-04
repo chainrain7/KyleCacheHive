@@ -15,6 +15,8 @@
 #   t7 大值回归（1KB / 64KB / 300KB 的值 put + get，验证两个方向的分帧）
 #   t8 RPC 框架独立冒烟（rpcExample 的 provider + consumer；示例客户端每次请求间隔 5s，10 次约 50s）
 #   t9 内存泄漏检查（15s 纯读压测前后三个节点的 RSS）
+#   t10 分区安全（RPC 故障注入：隔离旧 leader -> 新 leader 提交新值 -> 旧 leader 上的读写必须失败 -> 愈合 ->
+#       杀掉新 leader -> 旧 leader 当选后必须读到新值）
 set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -23,18 +25,26 @@ WORK=${WORK:-$HOME/kvcachehive-regress}
 mkdir -p "$WORK" && cd "$WORK" || exit 1
 OUT_LOG=$WORK/regress-output-$(date +%Y%m%d-%H%M%S).log
 exec > >(tee "$OUT_LOG") 2>&1
-STOP_ALL() { pkill -9 -x raftCoreRun 2>/dev/null; pkill -9 -x benchMain 2>/dev/null; pkill -9 -x kvRecoverTest 2>/dev/null; pkill -9 -x kvBigValueTest 2>/dev/null; }
+STOP_ALL() { pkill -9 -x raftCoreRun 2>/dev/null; pkill -9 -x benchMain 2>/dev/null; pkill -9 -x kvRecoverTest 2>/dev/null; pkill -9 -x kvBigValueTest 2>/dev/null; pkill -9 -x kvPartitionTest 2>/dev/null; }
 FRESH() { STOP_ALL; sleep 1; rm -f persist*.txt test.conf; }
 START() { setsid ./raftCoreRun -n 3 -f test.conf > "$1" 2>&1 < /dev/null & }
 STATE() { for n in 0 1 2; do python3 "$SCRIPT_DIR/readstate.py" persist$n.txt; done; }
 SAME() { python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --same; }
-LEADER_ID() { python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --leader | cut -d= -f2; }
-# 等集群就绪：选出 leader（三节点持久化状态里 term 相同、且投给同一个节点，见 readstate.py --leader）之后再留 1 秒，
+# LIVE（空格分隔的节点号）非空时只看这些节点的文件：有节点宕机时它的文件停在最旧的状态，不能参与 leader 判定
+LIVE=""
+LEADER_ID() {
+  local livecsv=""
+  [ -n "$LIVE" ] && livecsv="--live $(echo $LIVE | tr ' ' ',')"
+  python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --leader $livecsv | cut -d= -f2
+}
+# 等集群就绪：选出 leader（参与判定的节点持久化状态里 term 相同、且投给同一个节点，见 readstate.py --leader）之后再留 1 秒，
 # 给首次心跳和 no-op 提交。最多等 30 秒，超时打印失败标记。就绪后 leader 的节点号放在全局变量 LEADER 里。
+# 可选参数：参与判定的节点号列表（默认三个节点都算）。
 #（原来是固定 sleep 14：节点启动靠 sleep(6)+sleep(n-me) 错开；现在改为配置文件就绪协议，启动约 1 秒）
 WAIT_READY() {
   local i
   LEADER=""
+  LIVE="$*"
   for i in $(seq 1 60); do
     LEADER=$(LEADER_ID)
     case "$LEADER" in 0|1|2) sleep 1; echo "集群就绪，leader=node$LEADER"; return 0;; esac
@@ -64,9 +74,9 @@ WRITE_UNTIL_SNAPSHOT() {
   return 1
 }
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" "$BIN/kvRecoverTest" "$BIN/callerMain" "$BIN/provider" "$BIN/consumer" . 2>/dev/null
-cp -f "$BIN/kvBigValueTest" . 2>/dev/null
+cp -f "$BIN/kvBigValueTest" "$BIN/kvPartitionTest" . 2>/dev/null
 
-ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9"
+ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9 t10"
 # 用例名先校验：拼错的用例名（如 t99）以前会被 case 静默跳过，结尾照样打印 PASS
 for t in "$@"; do
   case " $ALL_CASES " in
@@ -239,6 +249,41 @@ b = [int(x) for x in sys.argv[1].split()]
 a = [int(x) for x in sys.argv[2].split()]
 print("rss_delta_kb:  " + " ".join(str(y - x) for x, y in zip(b, a)) + "   (node0 node1 node2)")
 EOF
+  STOP_ALL
+  ;;
+t10)
+  echo "########## t10: 分区安全（故障注入隔离旧 leader -> 旧 leader 上的读写必须失败 -> 愈合 -> 杀新 leader -> 旧 leader 当选后读到新值）"
+  FRESH
+  # 故障规则文件经环境变量交给三个节点进程；规则内容由 kvPartitionTest 改写，节点最多 100ms 自动重新加载
+  : > $WORK/fault.conf
+  KVRAFT_FAULT_FILE=$WORK/fault.conf START $WORK/fix_t10.log
+  WAIT_READY || { : > $WORK/fault.conf; STOP_ALL; continue; }
+  OLDL=$LEADER
+  timeout 60 ./kvPartitionTest -f test.conf -r $WORK/fault.conf -l "$OLDL" > $WORK/fix_t10_p1.log 2>&1
+  P1=$?
+  cat $WORK/fix_t10_p1.log
+  NEWL=$(grep -o 'new_leader=node[0-9]' $WORK/fix_t10_p1.log | tail -1 | cut -d= -f2 | tr -d 'node')
+  LASTF=""
+  for n in 0 1 2; do [ "$n" != "$OLDL" ] && [ "$n" != "$NEWL" ] && LASTF=$n; done
+  echo "partition_phase1_exit=$P1 old_leader=node$OLDL new_leader=node${NEWL:-unknown} other_follower=node${LASTF:-unknown}"
+  if [ "$P1" -ne 0 ] || ! grep -q '\[PARTITION\] phase1 PASS' $WORK/fix_t10_p1.log || [ -z "$NEWL" ] || [ -z "$LASTF" ]; then
+    echo "!!! 分区测试第一阶段没有通过（见 $WORK/fix_t10_p1.log）"
+    : > $WORK/fault.conf; STOP_ALL; continue
+  fi
+  # 第一阶段结束时已解除对旧 leader 的隔离，并让另一个 follower 发不出请求（收发应答不受影响，仍可投票）
+  sleep 1
+  echo "--- 愈合后三个节点（旧 leader 上没提交的写入应已被新 leader 的日志覆盖，最后日志下标一致）："
+  STATE
+  SAME
+  kill -9 "$(PID_OF "$NEWL")"
+  # 新 leader 已死，只看剩下两个节点的文件
+  WAIT_READY "$OLDL $LASTF" || { : > $WORK/fault.conf; STOP_ALL; continue; }
+  if [ "$LEADER" != "$OLDL" ]; then
+    echo "!!! 杀掉新 leader 后当选的是 node$LEADER，应为旧 leader node$OLDL（另一个 follower 发不出请求的规则没生效？）"
+  fi
+  timeout 20 ./kvPartitionTest -f test.conf -c v2 | tail -1
+  echo "check_exit=${PIPESTATUS[0]}"
+  : > $WORK/fault.conf
   STOP_ALL
   ;;
 esac

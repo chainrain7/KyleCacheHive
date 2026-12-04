@@ -30,3 +30,10 @@ target_link_libraries(kvRecoverTest skip_list_on_raft protobuf boost_serializati
 set(SRC_LIST5 kvBigValueTest.cpp)
 add_executable(kvBigValueTest ${src_raftClerk} ${SRC_LIST5} ${src_common})
 target_link_libraries(kvBigValueTest skip_list_on_raft protobuf boost_serialization)
+
+#################################
+
+# 分区安全测试：配合 RPC 故障注入（环境变量 KVRAFT_FAULT_FILE），验证被隔离的旧 leader 不能提供读写、愈合后一致
+set(SRC_LIST6 kvPartitionTest.cpp)
+add_executable(kvPartitionTest ${src_raftClerk} ${SRC_LIST6} ${src_common})
+target_link_libraries(kvPartitionTest skip_list_on_raft protobuf boost_serialization)

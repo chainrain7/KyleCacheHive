@@ -2,11 +2,14 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include "rpcheader.pb.h"
 #include "rpcframe.h"
+#include "rprintfault.h"
 #include "util.h"
 /*
 service_name =>  service描述
@@ -94,6 +97,9 @@ void RpcProvider::AppendNodeInfo(const std::string &configFileName, int nodeInde
 
 // 启动rpc服务节点，开始提供rpc远程网络调用服务
 void RpcProvider::Run(int nodeIndex, short port, const std::string &configFileName) {
+  //登记监听端口：本进程发出的请求会在请求头里带上它，故障注入按端口区分请求来自哪个节点
+  rpcfault::SetLocalPort(port);
+
   //获取可用ip
   std::string ip = GetLocalIp();
 
@@ -218,6 +224,15 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
     return false;
   }
 
+  // 故障注入（测试用；没设置 KVRAFT_FAULT_FILE 时下面两步什么都不做）：接收方一侧的丢弃 / 延迟。
+  // 丢弃：这一帧直接扔掉，不处理也不回包，调用方等到接收超时。
+  // 延迟：不能睡在收包的网络线程里，后面把这个请求直接交给业务线程池，由它睡完再执行
+  const int callerPort = static_cast<int>(rpcHeader.caller_port());
+  if (rpcfault::ShouldDropIn(callerPort)) {
+    return true;
+  }
+  const int inDelayMs = rpcfault::DelayMsIn(callerPort);
+
   // 获取rpc方法参数的字符流数据
   std::string args_str;
   // 直接读取args_size长度的字符串数据
@@ -288,6 +303,14 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
     ~RestorePending() { t_pending = saved; }
   } restore{t_pending};
   t_pending = &dispatch;
+  if (inDelayMs > 0) {
+    // 故障注入的入站延迟：到业务线程池里睡够再执行，不占网络线程
+    m_handlerPool.Submit([run = dispatch.run, inDelayMs]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(inDelayMs));
+      run();
+    });
+    return true;
+  }
   dispatch.run();
   if (*dispatch.deferred) {
     // 重新执行是一次完整的调用，它结束时的回包必须发出去：先把标志清掉再提交
