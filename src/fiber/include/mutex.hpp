@@ -2,7 +2,6 @@
 #define __MONSOON_MUTEX_H_
 
 #include <pthread.h>
-#include <stdint.h>
 #include <atomic>
 #include <functional>
 #include <iostream>

@@ -1233,13 +1233,7 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
     m_commitIndex = m_lastSnapshotIncludeIndex;
   }
   // 恢复出的状态与磁盘一致，同步持久化签名，避免重启后第一次心跳就重写一遍相同的文件
-  m_lastPersistedSig = {m_currentTerm,
-                        m_votedFor,
-                        m_lastSnapshotIncludeIndex,
-                        m_lastSnapshotIncludeTerm,
-                        static_cast<int>(m_logs.size()),
-                        m_logs.empty() ? 0 : m_logs.back().logindex(),
-                        m_logs.empty() ? 0 : m_logs.back().logterm()};
+  m_lastPersistedSig = computePersistSig();
 
   DPrintf("[Init&ReInit] Sever %d, term %d, lastSnapshotIncludeIndex {%d} , lastSnapshotIncludeTerm {%d}", m_me,
           m_currentTerm, m_lastSnapshotIncludeIndex, m_lastSnapshotIncludeTerm);

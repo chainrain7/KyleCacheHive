@@ -78,13 +78,18 @@ static std::string BacktraceToString(int size, int skip, const std::string &pref
   return ss.str();
 }
 
-// 断言处理
+// 断言处理：条件不成立就是致命错误——打印位置和调用栈后直接终止进程。
+// 不能用 assert：Release（-DNDEBUG）下 assert 被编译掉，协程调度器的状态机出错后会带着损坏的状态继续运行
+//（getcontext/swapcontext/epoll_ctl 失败后没有任何恢复手段）。用 abort 而不是 exit：exit 会跑静态对象的
+// 析构，其中 IOManager 的析构又会调回 CondPanic。错误行以 "Error:" 开头，与 myAssert 一致，便于日志检索
 static void CondPanic(bool condition, std::string err) {
-  if (!condition) {
-    std::cout << "[assert by] (" << __FILE__ << ":" << __LINE__ << "),err: " << err << std::endl;
-    std::cout << "[backtrace]\n" << BacktraceToString(6, 3, "") << std::endl;
-    assert(condition);
+  if (condition) {
+    return;
   }
+  std::cerr << "Error: [fiber] " << __FILE__ << ":" << __LINE__ << ": " << err << std::endl;
+  std::cerr << "[backtrace]\n" << BacktraceToString(6, 3, "") << std::endl;
+  std::cerr.flush();
+  std::abort();
 }
 }  // namespace monsoon
 

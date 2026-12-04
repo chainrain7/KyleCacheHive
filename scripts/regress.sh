@@ -51,7 +51,22 @@ WRITE_UNTIL_SNAPSHOT() {
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" "$BIN/kvRecoverTest" "$BIN/callerMain" "$BIN/provider" "$BIN/consumer" . 2>/dev/null
 cp -f "$BIN/kvBigValueTest" . 2>/dev/null
 
-if [ $# -eq 0 ]; then set -- t1 t2 t3 t4 t5 t6 t7 t8 t9; echo "未指定用例，默认跑全部：$*"; fi
+ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9"
+# 用例名先校验：拼错的用例名（如 t99）以前会被 case 静默跳过，结尾照样打印 PASS
+for t in "$@"; do
+  case " $ALL_CASES " in
+    *" $t "*) ;;
+    *) echo "!!! 未知用例名：$t（可用：$ALL_CASES）"; exit 2;;
+  esac
+done
+if [ $# -eq 0 ]; then set -- $ALL_CASES; echo "未指定用例，默认跑全部：$*"; fi
+
+# 节点存活检查：3 个节点 + 1 个父进程 = 4 个 raftCoreRun 进程，少了说明有节点崩溃
+EXPECT_ALIVE() {
+  local alive
+  alive=$(pgrep -x raftCoreRun | wc -l)
+  if [ "$alive" -ne 4 ]; then echo "!!! 存活的 raftCoreRun 进程只有 $alive 个（应为 4：3 个节点 + 父进程）"; fi
+}
 
 for t in "$@"; do
 case "$t" in
@@ -88,6 +103,7 @@ t1|t2|t3)
   STATE
   SAME
   echo "parse_error=$(grep -c 'parse error' $WORK/fix_${t}b.log) assert_or_exit=$(grep -c '^Error' $WORK/fix_${t}b.log) alive=$(pgrep -x raftCoreRun | wc -l)"
+  EXPECT_ALIVE
   timeout 20 ./kvRecoverTest get -f test.conf | tail -1
   STOP_ALL
   ;;
@@ -114,17 +130,23 @@ t4)
   STATE
   SAME
   echo "parse_error=$(grep -c 'parse error' $WORK/fix_t4.log) assert_or_exit=$(grep -c '^Error' $WORK/fix_t4.log) alive=$(pgrep -x raftCoreRun | wc -l)"
+  EXPECT_ALIVE
   timeout 20 ./kvRecoverTest get -f test.conf | tail -1
   STOP_ALL
   ;;
 t5)
-  echo "########## t5: 常规回归（callerMain / 混合压测 / 崩溃恢复）"
+  echo "########## t5: 常规回归（callerMain 500 轮写读校验 / 混合压测 / 崩溃恢复）"
   FRESH
   START $WORK/fix_t5a.log
   sleep 14
   timeout 90 ./callerMain > $WORK/fix_t5_caller.log 2>&1
-  echo "callerMain exit=$? success=$(grep -c 'get return' $WORK/fix_t5_caller.log)"
-  ./benchMain -t 4 -d 10 -g 80 -k 100 -f test.conf | grep RESULT
+  CALLER_EXIT=$?
+  echo "callerMain exit=$CALLER_EXIT $(grep -o '\[CALLER\] [A-Za-z]* ([0-9]*/[0-9]*' $WORK/fix_t5_caller.log)"
+  if [ "$CALLER_EXIT" -ne 0 ] || ! grep -q '\[CALLER\] PASS (500/500' $WORK/fix_t5_caller.log; then
+    echo "!!! callerMain 没有通过：500 轮写读不一致或没跑完（见 $WORK/fix_t5_caller.log）"
+  fi
+  line=$(./benchMain -t 4 -d 10 -g 80 -k 100 -f test.conf | grep RESULT)
+  echo "${line:-!!! 混合压测没有输出 RESULT}"
   timeout 20 ./kvRecoverTest put -f test.conf > /dev/null
   STOP_ALL
   sleep 1
@@ -132,6 +154,7 @@ t5)
   sleep 14
   timeout 20 ./kvRecoverTest get -f test.conf | tail -1
   echo "assert_or_exit=$(grep -c '^Error' $WORK/fix_t5a.log $WORK/fix_t5b.log | tr '\n' ' ')"
+  EXPECT_ALIVE
   STOP_ALL
   ;;
 t6)
@@ -158,9 +181,12 @@ t7)
   START $WORK/fix_t7.log
   sleep 14
   timeout 60 ./kvBigValueTest -f test.conf > $WORK/fix_t7_client.log 2>&1
-  echo "exit=$?"
+  BIG_EXIT=$?
+  echo "exit=$BIG_EXIT"
+  if [ "$BIG_EXIT" -ne 0 ]; then echo "!!! kvBigValueTest 退出码 $BIG_EXIT（应为 0）"; fi
   grep BIGVALUE $WORK/fix_t7_client.log
   echo "rpc_fail_lines=$(grep -c 'rpc failed\|connect fail' $WORK/fix_t7_client.log) alive=$(pgrep -x raftCoreRun | wc -l)"
+  EXPECT_ALIVE
   STOP_ALL
   ;;
 t8)
@@ -170,7 +196,12 @@ t8)
   setsid ./provider > $WORK/fix_t8_provider.log 2>&1 < /dev/null &
   sleep 1
   timeout 70 ./consumer > $WORK/fix_t8_consumer.log 2>&1
-  echo "consumer exit=$? success=$(grep -c 'response success' $WORK/fix_t8_consumer.log)/10"
+  CONSUMER_EXIT=$?
+  CONSUMER_OK=$(grep -c 'response success' $WORK/fix_t8_consumer.log)
+  echo "consumer exit=$CONSUMER_EXIT success=$CONSUMER_OK/10"
+  if [ "$CONSUMER_EXIT" -ne 0 ] || [ "$CONSUMER_OK" -ne 10 ]; then
+    echo "!!! RPC 冒烟只有 $CONSUMER_OK/10 次成功（consumer 退出码 $CONSUMER_EXIT）"
+  fi
   pkill -x provider 2>/dev/null
   ;;
 t9)
@@ -180,7 +211,8 @@ t9)
   sleep 14
   ./benchMain -t 1 -d 3 -g 100 -k 100 -f test.conf > /dev/null   # 预热
   R0=$(RSS_ALL)
-  ./benchMain -t 4 -d 15 -g 100 -k 100 -f test.conf | grep RESULT
+  line=$(./benchMain -t 4 -d 15 -g 100 -k 100 -f test.conf | grep RESULT)
+  echo "${line:-!!! 纯读压测没有输出 RESULT}"
   # Raft::GetReadIndex（src/raftCore/raft.cpp，确认线程创建在 1068 行附近）每次读都给每个 follower
   # 起一个 detached 确认线程，纯读压测刚结束时这批线程还没排空，瞬时 RSS 虚高且随机
   # （2026-11-30 实测 4 次增量 +123152~+487680 KB）。
@@ -203,7 +235,7 @@ echo done
 
 # 结尾扫描全程输出里的失败标记并决定退出码：0 = 通过，1 = 出现失败标记（见头注释判读一节）
 sleep 1   # 等 tee 把缓冲写完
-MARK='FAIL|!!!|SAME\([A-Za-z]+\)=False|parse_error=[1-9]|rpc_fail_lines=[1-9]|assert_or_exit=[1-9]|assert_or_exit=.*\.log:[1-9]'
+MARK='FAIL|!!!|SAME\([A-Za-z]+\)=False|parse_error=[1-9]|rpc_fail_lines=[1-9]|assert_or_exit=[1-9]|assert_or_exit=.*\.log:[1-9]|fail=[1-9]|alive=[0-3]([^0-9]|$)|exit=[1-9]'
 FAILS=$(grep -nE "$MARK" "$OUT_LOG")
 if [ -n "$FAILS" ]; then
   echo "$FAILS"
