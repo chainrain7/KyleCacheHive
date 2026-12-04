@@ -207,6 +207,11 @@ void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcP
   int _ = -1;
   bool isleader = false;
 
+  // follower 直接拒绝，不阻塞，留在网络线程里处理；leader 要等共识（最长 CONSENSUS_TIMEOUT），
+  // 在写进日志之前把请求转交业务线程池，免得占住网络线程（转交后这里直接返回，见 DeferToWorkerPool 的说明）
+  if (m_raftNode->IsLeader() && RpcProvider::DeferToWorkerPool()) {
+    return;
+  }
   m_raftNode->Start(op, &raftIndex, &_, &isleader);
 
   if (!isleader) {

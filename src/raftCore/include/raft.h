@@ -210,6 +210,9 @@ class Raft : public raftRpcProctoc::raftRpc {
    */
   int GetLastSnapshotIncludeIndex();
 
+  // 此刻是否以 leader 身份运行（无锁读，只用于提前排除"肯定不是 leader"的请求；真正提交写入仍由 Start 判定）
+  bool IsLeader() const { return m_status.load(std::memory_order_relaxed) == Leader; }
+
  private:
   /// 当前可持久化状态的签名：(term, votedFor, 快照Index, 快照Term, 日志条数, 末条日志Index, 末条日志Term)。
   /// persist()/persistSnapshot() 用它与 m_lastPersistedSig 比对做落盘去重。持锁调用

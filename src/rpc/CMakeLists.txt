@@ -4,6 +4,7 @@ set(src_rpc
         ${CMAKE_CURRENT_SOURCE_DIR}/mprpcchannel.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/mprpcconfig.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/mprpccontroller.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/handlerpool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rpcprovider.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rpcheader.pb.cpp
         CACHE INTERNAL "src/rpc 源文件列表")

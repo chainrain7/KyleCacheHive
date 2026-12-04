@@ -14,6 +14,30 @@ service_name =>  service描述
                         method_name  =>  method方法对象
 json   protobuf
 */
+// handler 完成后的回调：序列化并发送响应，然后自我销毁（与 protobuf NewCallback 创建的闭包语义一致）。
+// 持有一份 response 的 shared_ptr 和连接：即使 handler 转交到业务线程池执行，发送前两者也一定存活。
+// 请求被转交时，网络线程里那次作废的调用同样会走到 Run()——这次不发送，回调对象留给线程池里的重新执行用
+class RpcProvider::ResponseClosure : public google::protobuf::Closure {
+ public:
+  ResponseClosure(RpcProvider *provider, const muduo::net::TcpConnectionPtr &conn,
+                  std::shared_ptr<google::protobuf::Message> response, std::shared_ptr<bool> deferred)
+      : m_provider(provider), m_conn(conn), m_response(std::move(response)), m_deferred(std::move(deferred)) {}
+
+  void Run() override {
+    if (*m_deferred) {
+      return;
+    }
+    m_provider->SendRpcResponse(m_conn, m_response);
+    delete this;
+  }
+
+ private:
+  RpcProvider *m_provider;
+  muduo::net::TcpConnectionPtr m_conn;
+  std::shared_ptr<google::protobuf::Message> m_response;
+  std::shared_ptr<bool> m_deferred;
+};
+
 // 这里是框架提供给外部使用的，可以发布rpc方法的函数接口
 // 只是简单的把服务描述符和方法描述符全部保存在本地而已
 void RpcProvider::NotifyService(google::protobuf::Service *service) {
@@ -236,41 +260,54 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
 
   // 生成rpc方法调用的请求request和响应response参数,由于是rpc的请求，因此请求需要通过request来序列化
   // 请求/响应消息都必须释放：原实现 New() 之后从不 delete，每个 RPC 都泄漏两个消息对象
-  //（闭包不需要管：NewCallback 创建的闭包 Run() 之后自行销毁）
-  std::unique_ptr<google::protobuf::Message> request(service->GetRequestPrototype(method).New());
+  // 用 shared_ptr：请求可能先在网络线程里执行一次、被转交到业务线程池后重新执行，两次执行共享同一份请求对象；
+  // 响应对象由下面创建的回调对象一直持有到发送完成
+  std::shared_ptr<google::protobuf::Message> request(service->GetRequestPrototype(method).New());
   if (!request->ParseFromString(args_str)) {
     std::cout << "request parse error" << std::endl;
     return true;
   }
   std::shared_ptr<google::protobuf::Message> response(service->GetResponsePrototype(method).New());
 
-  // 给下面的method方法的调用，绑定一个Closure的回调函数
-  // closure是执行完本地方法之后会发生的回调，因此需要完成序列化和反向发送请求的操作
-  //（闭包持有一份 response 的 shared_ptr，响应发送完之前对象一定存活）
-  google::protobuf::Closure *done =
-      google::protobuf::NewCallback<RpcProvider, const muduo::net::TcpConnectionPtr &,
-                                    std::shared_ptr<google::protobuf::Message>>(this, &RpcProvider::SendRpcResponse, conn,
-                                                                                response);
-
-  // 在框架上根据远端rpc请求，调用当前rpc节点上发布的方法
-  // new UserService().Login(controller, request, response, done)
-
-  /*
-  为什么下面这个service->CallMethod 要这么写？或者说为什么这么写就可以直接调用远程业务方法了
-  这个service在运行的时候会是注册的service
-  // 用户注册的service类 继承 .protoc生成的serviceRpc类 继承 google::protobuf::Service
-  // 用户注册的service类里面没有重写CallMethod方法，是 .protoc生成的serviceRpc类 里面重写了google::protobuf::Service中
-  的纯虚函数CallMethod，而 .protoc生成的serviceRpc类 会根据传入参数自动调取 生成的xx方法（如Login方法），
-  由于xx方法被 用户注册的service类 重写了，因此这个方法运行的时候会调用 用户注册的service类 的xx方法
-  真的是妙呀
-  */
-  //真正调用方法。注意不能 delete done：protobuf 的 NewCallback 创建的闭包在 Run() 之后会自行销毁
+  // 注意不能 delete done：回调对象在 Run() 之后自行销毁
   //（本项目的 handler 都是同步实现，返回前已经调用过 done->Run()）
-  service->CallMethod(method, nullptr, request.get(), response.get(), done);
+  PendingDispatch dispatch;
+  dispatch.deferred = std::make_shared<bool>(false);
+  google::protobuf::Closure *done = new ResponseClosure(this, conn, response, dispatch.deferred);
+  dispatch.run = [service, method, request, response, done]() {
+    service->CallMethod(method, nullptr, request.get(), response.get(), done);
+  };
+
+  // handler 先在当前网络线程里直接执行（与转交线程池相比，省掉"唤醒工作线程"和"回包时切回网络线程"
+  // 两次线程切换）。会长时间阻塞的 handler 自己调用 DeferToWorkerPool() 把请求转交业务线程池：
+  // 那次调用什么都没做就返回了（没有调用 done），这里把同一个请求重新提交到线程池执行。
+  // 否则一个等共识的 PutAppend（最长 500ms）会占住网络线程，落在同一个网络线程上的其他连接
+  //（包括心跳）都排在他后面得不到处理
+  struct RestorePending {
+    PendingDispatch *saved;
+    ~RestorePending() { t_pending = saved; }
+  } restore{t_pending};
+  t_pending = &dispatch;
+  dispatch.run();
+  if (*dispatch.deferred) {
+    // 重新执行是一次完整的调用，它结束时的回包必须发出去：先把标志清掉再提交
+    *dispatch.deferred = false;
+    m_handlerPool.Submit(std::move(dispatch.run));
+  }
+  return true;
+}
+
+bool RpcProvider::DeferToWorkerPool() {
+  if (t_pending == nullptr) {
+    return false;  // 已经在业务线程里，或者不是在 RPC handler 的上下文中
+  }
+  *t_pending->deferred = true;
   return true;
 }
 
 // Closure的回调操作，用于序列化rpc的响应和网络发送,发送响应回去
+// 多数情况下在收包的网络线程里被调用；handler 转交了业务线程池时在池的工作线程里调用。
+// TcpConnection::send 是线程安全的：其他线程调用时它会切回该连接所在的网络线程再写，字符串内容随任务一起拷贝
 void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr &conn,
                                   std::shared_ptr<google::protobuf::Message> response) {
   std::string response_str;
