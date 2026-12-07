@@ -32,6 +32,10 @@ const int RpcRecvTimeoutMs = 1000;
 // 期间调用线程一直卡在 channel 的串行锁上
 const int RpcConnectTimeoutMs = 1000;
 
+// 等 WAL 记录落盘的最长时间（毫秒）：投票、追加日志的应答之前要等改动过的状态落盘（落盘策略见 Persister.h）。
+// 取得比 RPC 收发超时略短：对方已经超时的应答没有意义，不如当这次请求失败、让对方重试
+const int PersistWaitMs = 900;
+
 // Leader lease（线性一致读）：leader 在最近 LeaderLeaseTimeoutMs 内得到过多数派对本任期心跳的确认，
 // 就可以直接用本地 commitIndex 作为一致读位点，不用每次读都发一轮确认。
 // 安全前提：follower 在收到 leader 的 AE/快照之后 minRandomizedElectionTime 之内不响应任何投票请求，

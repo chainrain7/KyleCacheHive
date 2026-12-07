@@ -5,9 +5,6 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <boost/archive/text_iarchive.hpp>
-#include <boost/archive/text_oarchive.hpp>
-#include <boost/serialization/access.hpp>
 #include <condition_variable>  // pthread_condition_t
 #include <functional>
 #include <iostream>
@@ -16,7 +13,9 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#include <vector>
 #include "config.h"
+#include "persist.pb.h"  // Op 的序列化
 
 template <class F>
 class DeferClass {
@@ -130,34 +129,38 @@ class Op {
   // Your definitions here.
   // Field names must start with capital letters,
   // otherwise RPC will break.
-  std::string Operation;  // "Get" "Put" "Append"
+  std::string Operation;  // "Put" "Append"；空串是 leader 当选时追加的 no-op（Get 不进日志）
   std::string Key;
   std::string Value;
   std::string ClientId;  //客户端号码
-  int RequestId;         //客户端号码请求的Request的序列号，为了保证线性一致性
+  int RequestId = 0;     //客户端号码请求的Request的序列号，为了保证线性一致性
                          // IfDuplicate bool // Duplicate command can't be applied twice , but only for PUT and APPEND
 
  public:
-  // todo
-  //为了协调raftRPC中的command只设置成了string,这个的限制就是正常字符中不能包含|
-  //当然后期可以换成更高级的序列化方法，比如protobuf
+  // raft 日志条目的 command 字段只放得下一个字符串：用 protobuf（persist.proto 里的 Op）序列化，
+  // 任意字节串的 key / value 都能原样往返。原来是 boost text archive：体积大、序列化慢，
+  // 而且恢复用的持久化格式被绑死在 boost 上
   std::string asString() const {
-    std::stringstream ss;
-    boost::archive::text_oarchive oa(ss);
-
-    // write class instance to archive
-    oa << *this;
-    // close archive
-
-    return ss.str();
+    raftPersistProctoc::Op op;
+    op.set_operation(Operation);
+    op.set_key(Key);
+    op.set_value(Value);
+    op.set_client_id(ClientId);
+    op.set_request_id(RequestId);
+    return op.SerializeAsString();
   }
 
-  bool parseFromString(std::string str) {
-    std::stringstream iss(str);
-    boost::archive::text_iarchive ia(iss);
-    // read class state from archive
-    ia >> *this;
-    return true;  // todo : 解析失敗如何處理，要看一下boost庫了
+  bool parseFromString(const std::string& str) {
+    raftPersistProctoc::Op op;
+    if (!op.ParseFromString(str)) {
+      return false;
+    }
+    Operation = op.operation();
+    Key = op.key();
+    Value = op.value();
+    ClientId = op.client_id();
+    RequestId = op.request_id();
+    return true;
   }
 
  public:
@@ -165,17 +168,6 @@ class Op {
     os << "[MyClass:Operation{" + obj.Operation + "},Key{" + obj.Key + "},Value{" + obj.Value + "},ClientId{" +
               obj.ClientId + "},RequestId{" + std::to_string(obj.RequestId) + "}";  // 在这里实现自定义的输出格式
     return os;
-  }
-
- private:
-  friend class boost::serialization::access;
-  template <class Archive>
-  void serialize(Archive& ar, const unsigned int version) {
-    ar& Operation;
-    ar& Key;
-    ar& Value;
-    ar& ClientId;
-    ar& RequestId;
   }
 };
 

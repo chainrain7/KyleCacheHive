@@ -3,36 +3,133 @@
 
 #ifndef SKIP_LIST_ON_RAFT_PERSISTER_H
 #define SKIP_LIST_ON_RAFT_PERSISTER_H
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include "persist.pb.h"
+#include "raftRPC.pb.h"
+
+// Raft 状态的持久化层：checkpoint 文件 + 追加写的 WAL。
+//
+// 文件（都在进程工作目录，按节点号区分）：
+//   persist{me}.txt          checkpoint：magic "KVCP" + [4B 小端 RaftState 长度] + RaftState（protobuf）+ 状态机快照字节。
+//                            raftstate 和快照必须原子地成对更新，所以放同一个文件：分成两个文件分别 rename，
+//                            崩溃落在两次 rename 之间会出现"新 raftstate（日志已截断）+ 旧快照"的不一致对，
+//                            截掉的日志在两边都找不到，数据永久丢失
+//   persist{me}.wal.{seg}    WAL 段：一串记录，每条 [4B 大端 body 长度][4B 大端 body 的 crc32][body = WalRecord]。
+//                            每做一次 checkpoint 换一段（seg 递增），新 checkpoint 落盘之后旧段被删除
+//
+// 写路径：raft 层修改状态时调用 AppendLog / SaveTermVote，这里只把记录放进队列就返回（持 raft 锁调用，不做 IO）。
+// 单独的写线程把队列里的记录成批追加到 WAL、按落盘策略 fsync，然后推进"已落盘序号"并唤醒等待者。
+// 需要"落盘之后才能应答"的调用方（投票、AppendEntries）在 raft 锁外面 WaitDurable(seq)。
+//
+// 落盘策略（环境变量 KVRAFT_FSYNC）：
+//   always（默认）   每一批都 fsync
+//   interval[=N]    最多每 N 毫秒 fsync 一次（默认 10），把这段时间里的多次写合并成一次 fsync
+//   never           只 write 不 fsync：进程崩溃不丢数据（数据在页缓存里），机器掉电可能丢最后一段
+//
+// 写失败（write / fsync 返回错误）一律打印错误并终止进程：落盘失败之后继续对外服务，
+// 等于把"没有持久化"的数据当成"已经持久化"去应答，Raft 的安全性就没了
 class Persister {
  private:
-  std::mutex m_mtx;
-  /**
-   * 持久化文件名：raftstate 与 snapshot 存同一个文件（8字节raftstate长度 + raftstate + snapshot）。
-   * 两者必须原子地成对更新：如果分成两个文件分别 rename，崩溃落在两次 rename 之间会出现
-   * "新 raftstate（日志已截断）+ 旧 snapshot（状态机还是旧的）"的不一致对，
-   * 截断掉的日志在两边都找不到，数据永久丢失（6.824 的 persister 同样采用单文件方案）。
-   */
-  const std::string m_persistFileName;
-  /**
-   * raftState 当前内容的大小（缓存值，写入时同步更新）
-   */
-  long long m_raftStateSize;
-  /**
-   * snapshot 当前内容的缓存：SaveRaftState 只更新 raftstate 时需要原样保留 snapshot，
-   * 从缓存取，避免读文件
-   */
-  std::string m_snapshotCache;
+  enum class FsyncMode { kAlways, kInterval, kNever };
+
+  // 写线程的一个工作项
+  struct WriteRequest {
+    enum Kind { kRecord, kCheckpoint } kind = kRecord;
+    raftPersistProctoc::WalRecord record;  // kRecord
+    uint64_t uptoSeq = 0;                  // kCheckpoint：排在本请求之前的最后一个记录序号
+    raftPersistProctoc::RaftState checkpointState;
+    std::shared_ptr<const std::string> snapshot;  // kCheckpoint：状态机快照（和 m_snapshot 共享同一份）
+  };
+
+  void WriterLoop();
+  void Recover();
+  // 以下几个只由写线程调用
+  bool OpenSegment(uint64_t segment);
+  bool WriteRecord(const raftPersistProctoc::WalRecord& record);
+  bool WriteCheckpoint(const WriteRequest& request);
+  void SyncWAL();
+  void MarkDurable(uint64_t seq);
+  // 写线程在一批记录落盘之后调用 m_onDurable（不持 m_mutex）
+  void NotifyDurable();
+  [[noreturn]] static void Fatal(const std::string& what);
+  // 解析环境变量 KVRAFT_FSYNC；进程启动时调用一次
+  static void ParseFsyncPolicy(FsyncMode* mode, int* intervalMs);
+  // 把一个请求放进队列并分配序号，唤醒写线程
+  uint64_t Enqueue(WriteRequest&& request);
+
+  const std::string m_base;  // "persist{me}"，各文件名由它拼出来
+  const std::string m_checkpointFileName;
+
+  std::mutex m_mutex;                    // 保护本段以下的成员
+  std::condition_variable m_cv;          // 写线程：等新请求，或者等 interval 模式的下一次 fsync 时间
+  std::condition_variable m_durableCv;   // WaitDurable 的等待者
+  std::deque<WriteRequest> m_queue;
+  uint64_t m_nextSeq = 1;                // 下一个记录序号（只增不减）
+  uint64_t m_durableSeq = 0;             // 已经按落盘策略刷出去的最大序号
+  uint64_t m_writtenSeq = 0;             // 已经 write 进 WAL（未必 fsync）的最大序号
+  int64_t m_checkpointStateBytes = 0;    // checkpoint 里 RaftState 的字节数
+  int64_t m_walBytes = 0;                // 当前 WAL 段已经落盘的字节数
+  // 最近一次 checkpoint 里的状态机快照：恢复时从 checkpoint 文件读出来的，或者最近一次 SaveCheckpoint 传进来的
+  std::shared_ptr<const std::string> m_snapshot;
+  bool m_stopping = false;
+  // 构造函数里 ParseFsyncPolicy() 赋值，之后不变
+  FsyncMode m_fsyncMode = FsyncMode::kAlways;
+  int m_fsyncIntervalMs = 10;
 
  public:
-  void Save(std::string raftstate, std::string snapshot);
-  std::string ReadSnapshot();
-  void SaveRaftState(const std::string& data);
-  long long RaftStateSize();
-  std::string ReadRaftState();
+  // 构造时读 checkpoint、回放 WAL，完成恢复
   explicit Persister(int me);
-  ~Persister() = default;
+  ~Persister();
+  Persister(const Persister&) = delete;
+  Persister& operator=(const Persister&) = delete;
+
+  // 恢复出来的 raft 状态（checkpoint 加 WAL 回放的结果）。只在启动阶段（Raft::init）读一次
+  const raftPersistProctoc::RaftState& RestoredRaftState() const { return m_restoredState; }
+  // 最近一次 checkpoint 里的状态机快照（KvServer 启动时恢复状态机、leader 给落后节点发快照时用）
+  std::shared_ptr<const std::string> ReadSnapshot();
+
+  // 持 raft 锁调用：日志从 firstIndex 起被改写。truncate=false 表示从 firstIndex 起追加 entries，之前的不动；
+  // truncate=true 表示删掉 firstIndex 及其之后的全部日志，再追加 entries（entries 可以是空的，即只截断）。
+  // 返回记录序号
+  uint64_t AppendLog(int firstIndex, bool truncate, const std::vector<raftRpcProctoc::LogEntry>& entries);
+  // 持 raft 锁调用：(currentTerm, votedFor) 变了。返回记录序号
+  uint64_t SaveTermVote(int currentTerm, int votedFor);
+  // 持 raft 锁调用：做一个 checkpoint：把 state（此刻完整的 raft 状态）和状态机快照原子地写成新的 checkpoint
+  // 文件，之后换到新的 WAL 段。异步执行，不用等：checkpoint 落盘之前崩溃，恢复出来的是做快照之前的状态，同样正确
+  void SaveCheckpoint(const raftPersistProctoc::RaftState& state, std::string snapshot);
+
+  // 等到 seq 及之前的记录都已经按落盘策略刷出去。超时返回 false
+  bool WaitDurable(uint64_t seq, int timeoutMs);
+  uint64_t LastDurableSeq();
+  // 已落盘的 raft 状态字节数：checkpoint 里 RaftState 的大小 + 当前 WAL 段的大小。上层用它判断该不该做快照
+  int64_t RaftStateBytes();
+
+  // 注册"又有记录落盘了"的回调：写线程每处理完一批（m_durableSeq 前进之后）调用一次，在写线程上执行、
+  // 不持 Persister 的锁。回调里不要做耗时的事——它运行期间 WAL 没人写。
+  // 只能在恢复完成之后、任何记录入队之前设置（Raft::init 里）
+  void SetOnDurable(std::function<void()> callback) { m_onDurable = std::move(callback); }
+
+ private:
+  // 写线程每批落盘之后调用（见 SetOnDurable）；构造完成之后只读
+  std::function<void()> m_onDurable;
+  // 以下成员只由写线程访问
+  int m_walFd = -1;
+  uint64_t m_segment = 0;
+  int64_t m_walBytesWritten = 0;  // 当前段的字节数（写线程本地计数，随 MarkDurable 发布到 m_walBytes）
+  std::chrono::steady_clock::time_point m_lastFsyncTime{};
+  std::thread m_writer;
+  // Recover() 的结果，构造完成之后只读
+  raftPersistProctoc::RaftState m_restoredState;
 };
 
 #endif  // SKIP_LIST_ON_RAFT_PERSISTER_H

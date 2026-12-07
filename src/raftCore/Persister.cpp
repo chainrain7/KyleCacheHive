@@ -1,159 +1,642 @@
 //
 //
 #include "Persister.h"
-#include "util.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <boost/crc.hpp>
+
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
-// 原子落盘：写临时文件 -> fsync -> rename 原子替换 -> fsync 目录。
-// 崩溃时要么是旧文件、要么是完整新文件，不会出现写了一半的损坏状态。
-bool AtomicWriteFile(const std::string &fileName, const std::string &data) {
-  const std::string tmpName = fileName + ".tmp";
-  int fd = ::open(tmpName.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (fd < 0) {
-    DPrintf("[func-AtomicWriteFile] open %s error, errno:%d", tmpName.c_str(), errno);
-    return false;
-  }
+constexpr char kCheckpointMagic[4] = {'K', 'V', 'C', 'P'};
+
+// 单条 WAL 记录 body 的大小上限。只用来识别损坏的长度字段（文件剩余部分不足这个长度就当记录不完整），
+// 取一个远大于实际可能出现的值：一次 AppendEntries 最多带 MaxEntriesPerAppendEntries(256) 条日志
+constexpr uint64_t kMaxRecordBytes = 1ull << 30;
+
+// 持久化出错、进程主动终止时的退出码（区别于断言失败的 1 和被信号杀掉的情况）
+constexpr int kFatalExitCode = 70;
+
+void PutBE32(std::string* out, uint32_t value) {
+  char buf[4];
+  buf[0] = static_cast<char>((value >> 24) & 0xff);
+  buf[1] = static_cast<char>((value >> 16) & 0xff);
+  buf[2] = static_cast<char>((value >> 8) & 0xff);
+  buf[3] = static_cast<char>(value & 0xff);
+  out->append(buf, 4);
+}
+
+uint32_t GetBE32(const char* p) {
+  return (static_cast<uint32_t>(static_cast<unsigned char>(p[0])) << 24) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(p[1])) << 16) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(p[2])) << 8) | static_cast<unsigned char>(p[3]);
+}
+
+void PutLE32(std::string* out, uint32_t value) {
+  char buf[4];
+  buf[0] = static_cast<char>(value & 0xff);
+  buf[1] = static_cast<char>((value >> 8) & 0xff);
+  buf[2] = static_cast<char>((value >> 16) & 0xff);
+  buf[3] = static_cast<char>((value >> 24) & 0xff);
+  out->append(buf, 4);
+}
+
+uint32_t GetLE32(const char* p) {
+  return static_cast<unsigned char>(p[0]) | (static_cast<uint32_t>(static_cast<unsigned char>(p[1])) << 8) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(p[2])) << 16) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(p[3])) << 24);
+}
+
+uint32_t Crc32(const char* data, size_t len) {
+  boost::crc_32_type crc;
+  crc.process_bytes(data, len);
+  return crc.checksum();
+}
+
+std::string SegmentName(const std::string& base, uint64_t segment) { return base + ".wal." + std::to_string(segment); }
+
+bool WriteAll(int fd, const char* data, size_t size) {
   size_t written = 0;
-  while (written < data.size()) {
-    ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+  while (written < size) {
+    ssize_t n = ::write(fd, data + written, size - written);
     if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
-      DPrintf("[func-AtomicWriteFile] write %s error, errno:%d", tmpName.c_str(), errno);
-      ::close(fd);
+      return false;
+    }
+    if (n == 0) {
+      errno = EIO;
       return false;
     }
     written += static_cast<size_t>(n);
   }
-  const bool fsyncOk = ::fsync(fd) == 0;
+  return true;
+}
+
+// fsync 当前目录（各持久化文件都按相对路径建在这里）：新建文件、rename 之后目录项要落盘，
+// 否则机器掉电后文件可能不存在或者名字回退
+bool FsyncDir() {
+  int dirFd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dirFd < 0) {
+    return false;
+  }
+  const bool ok = ::fsync(dirFd) == 0;
+  ::close(dirFd);
+  return ok;
+}
+
+// 整个文件读进 out。文件不存在返回 false 且 errno == ENOENT；读出错也返回 false
+bool ReadWholeFile(const std::string& fileName, std::string* out) {
+  int fd = ::open(fileName.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  out->clear();
+  char buf[1 << 16];
+  for (;;) {
+    ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) {
+      break;
+    }
+    out->append(buf, static_cast<size_t>(n));
+  }
   ::close(fd);
-  if (!fsyncOk || ::rename(tmpName.c_str(), fileName.c_str()) != 0) {
-    DPrintf("[func-AtomicWriteFile] fsync/rename %s error, errno:%d", fileName.c_str(), errno);
-    return false;
-  }
-  // rename 只保证名字落盘的原子性，目录项也要 fsync 才能保证崩溃后文件名不回退
-  int dirFd = ::open(".", O_RDONLY | O_DIRECTORY);
-  if (dirFd >= 0) {
-    ::fsync(dirFd);
-    ::close(dirFd);
-  }
   return true;
 }
 
-// 文件格式：[8字节小端 raftstateSize][raftstate][snapshot]
-std::string EncodePersistFile(const std::string &raftState, const std::string &snapshot) {
-  std::string out;
-  out.reserve(8 + raftState.size() + snapshot.size());
-  uint64_t sz = static_cast<uint64_t>(raftState.size());
-  char header[8];
-  std::memcpy(header, &sz, sizeof(sz));  // 本机小端直接写，读回按同方式解，仅本机使用
-  out.append(header, sizeof(header));
-  out.append(raftState);
-  out.append(snapshot);
-  return out;
-}
-
-bool DecodePersistFile(const std::string &raw, std::string &raftState, std::string &snapshot) {
-  if (raw.size() < 8) {
+// checkpoint 文件：magic "KVCP" + [4B 小端 RaftState 长度] + RaftState + 快照
+bool DecodeCheckpoint(const std::string& raw, raftPersistProctoc::RaftState* state, std::string* snapshot,
+                      int64_t* stateBytes) {
+  if (raw.size() < 8 || !std::equal(kCheckpointMagic, kCheckpointMagic + 4, raw.data())) {
     return false;
   }
-  uint64_t sz;
-  std::memcpy(&sz, raw.data(), sizeof(sz));
-  if (sz > raw.size() - 8) {
-    return false;  // 文件损坏/不完整（理论上原子写不该出现）
+  const uint32_t len = GetLE32(raw.data() + 4);
+  if (len > raw.size() - 8) {
+    return false;
   }
-  raftState.assign(raw, 8, static_cast<size_t>(sz));
-  snapshot.assign(raw, 8 + static_cast<size_t>(sz), std::string::npos);
+  if (!state->ParseFromArray(raw.data() + 8, static_cast<int>(len))) {
+    return false;
+  }
+  snapshot->assign(raw, 8 + len, std::string::npos);
+  *stateBytes = len;
   return true;
 }
 
-// 整文件读入。持久化内容含 boost text archive（空格分隔的文本流），
-// 必须按整个文件读取；此前用 ifs >> string 只能读到第一个空白符，恢复必然失败。
-bool ReadWholeFile(const std::string &fileName, std::string &out) {
-  std::ifstream ifs(fileName, std::ios_base::in | std::ios_base::binary);
-  if (!ifs.good()) {
-    out.clear();
-    return false;
+// 把一条 WAL 记录作用到 state 上。记录与 state 里的日志接不上时返回 false
+bool ApplyRecord(const raftPersistProctoc::WalRecord& record, raftPersistProctoc::RaftState* state) {
+  const int lastLogIndex = state->last_snapshot_include_index() + state->logs_size();
+  switch (record.type()) {
+    case raftPersistProctoc::WalRecord::TERM_VOTE:
+      state->set_current_term(record.term());
+      state->set_voted_for(record.voted_for());
+      return true;
+    case raftPersistProctoc::WalRecord::APPEND:
+      if (record.entries_size() == 0) {
+        return true;
+      }
+      if (record.first_index() != lastLogIndex + 1) {
+        return false;
+      }
+      for (const auto& entry : record.entries()) {
+        *state->add_logs() = entry;
+      }
+      return true;
+    case raftPersistProctoc::WalRecord::TRUNCATE_APPEND: {
+      // first_index 必须落在快照点之后（含紧接末尾的位置）
+      if (record.first_index() < state->last_snapshot_include_index() + 1 || record.first_index() > lastLogIndex + 1) {
+        return false;
+      }
+      // 保留 first_index 之前的条目，之后的全部删掉
+      const int keep = record.first_index() - state->last_snapshot_include_index() - 1;
+      state->mutable_logs()->DeleteSubrange(keep, state->logs_size() - keep);
+      for (const auto& entry : record.entries()) {
+        *state->add_logs() = entry;
+      }
+      return true;
+    }
+    default:
+      return false;
   }
-  out.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-  return true;
+}
+
+// 回放一个 WAL 段的原始内容。从 firstSeq 起按序号逐条校验并作用到 state 上；
+// 遇到读不出来（长度/crc/序号/内容任一不对）的记录就停在那里。
+// lastSeq：最后一个成功回放的记录序号；validBytes：成功回放的部分在文件里的字节数
+// 返回 false 表示文件里有读不出来的记录
+bool ReplaySegment(const std::string& raw, uint64_t firstSeq, raftPersistProctoc::RaftState* state, uint64_t* lastSeq,
+                   size_t* validBytes) {
+  size_t off = 0;
+  uint64_t expected = firstSeq;
+  while (off < raw.size()) {
+    // 记录头都不完整：写到一半崩溃留下的
+    if (raw.size() - off < 8) {
+      break;
+    }
+    const uint32_t len = GetBE32(raw.data() + off);
+    const uint32_t crc = GetBE32(raw.data() + off + 4);
+    if (len == 0 || len > kMaxRecordBytes || len > raw.size() - off - 8) {
+      break;
+    }
+    const char* body = raw.data() + off + 8;
+    raftPersistProctoc::WalRecord record;
+    if (Crc32(body, len) != crc || !record.ParseFromArray(body, static_cast<int>(len)) || record.seq() != expected ||
+        !ApplyRecord(record, state)) {
+      break;
+    }
+    expected = record.seq() + 1;
+    off += 8 + len;
+  }
+  *lastSeq = expected - 1;
+  *validBytes = off;
+  return off == raw.size();
+}
+
+// 列出 base.wal.* 里段号不是 segment 的文件名
+std::vector<std::string> ListOtherSegments(const std::string& base, uint64_t segment) {
+  const std::string prefix = base + ".wal.";
+  const std::string keep = prefix + std::to_string(segment);
+  std::vector<std::string> names;
+  DIR* dir = ::opendir(".");
+  if (dir == nullptr) {
+    return names;
+  }
+  while (dirent* entry = ::readdir(dir)) {
+    const std::string name = entry->d_name;
+    if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0 && name != keep) {
+      names.push_back(name);
+    }
+  }
+  ::closedir(dir);
+  return names;
 }
 
 }  // namespace
 
-void Persister::Save(const std::string raftstate, const std::string snapshot) {
-  std::lock_guard<std::mutex> lg(m_mtx);
-  // raftstate 与 snapshot 成对原子写入同一文件，保证崩溃后两者始终是同一时刻的配对状态
-  if (AtomicWriteFile(m_persistFileName, EncodePersistFile(raftstate, snapshot))) {
-    m_raftStateSize = static_cast<long long>(raftstate.size());
-    m_snapshotCache = snapshot;
+void Persister::ParseFsyncPolicy(FsyncMode* mode, int* intervalMs) {
+  *mode = FsyncMode::kAlways;
+  *intervalMs = 10;
+  const char* env = ::getenv("KVRAFT_FSYNC");
+  if (env == nullptr || *env == '\0') {
+    return;
+  }
+  const std::string value(env);
+  if (value == "always") {
+    return;
+  }
+  if (value == "never") {
+    *mode = FsyncMode::kNever;
+    return;
+  }
+  if (value == "interval") {
+    *mode = FsyncMode::kInterval;
+    return;
+  }
+  if (value.compare(0, 9, "interval=") == 0) {
+    char* end = nullptr;
+    const long n = std::strtol(value.c_str() + 9, &end, 10);
+    if (end != value.c_str() + 9 && *end == '\0' && n >= 1 && n <= 1000) {
+      *mode = FsyncMode::kInterval;
+      *intervalMs = static_cast<int>(n);
+      return;
+    }
+  }
+  std::fprintf(stderr, "[Persister] 环境变量 KVRAFT_FSYNC 的值 \"%s\" 无法识别（可用 always / interval[=N] / never），按 always 处理\n",
+               env);
+}
+
+Persister::Persister(int me) : m_base("persist" + std::to_string(me)), m_checkpointFileName(m_base + ".txt") {
+  ParseFsyncPolicy(&m_fsyncMode, &m_fsyncIntervalMs);
+  Recover();
+  m_writer = std::thread(&Persister::WriterLoop, this);
+}
+
+Persister::~Persister() {
+  {
+    std::lock_guard<std::mutex> lg(m_mutex);
+    m_stopping = true;
+  }
+  m_cv.notify_all();
+  if (m_writer.joinable()) {
+    m_writer.join();
+  }
+  if (m_walFd >= 0) {
+    ::fsync(m_walFd);
+    ::close(m_walFd);
+    m_walFd = -1;
   }
 }
 
-void Persister::SaveRaftState(const std::string &data) {
-  std::lock_guard<std::mutex> lg(m_mtx);
-  // 只更新 raftstate，snapshot 从缓存原样保留，同样成对落盘
-  if (AtomicWriteFile(m_persistFileName, EncodePersistFile(data, m_snapshotCache))) {
-    m_raftStateSize = static_cast<long long>(data.size());
-  }
-}
-
-long long Persister::RaftStateSize() {
-  std::lock_guard<std::mutex> lg(m_mtx);
-  return m_raftStateSize;
-}
-
-std::string Persister::ReadRaftState() {
-  std::lock_guard<std::mutex> lg(m_mtx);
+void Persister::Recover() {
+  // ---- checkpoint ----
+  // 注意：不能清空已存在的持久化文件，节点重启后全靠它们恢复状态
   std::string raw;
-  ReadWholeFile(m_persistFileName, raw);
-  std::string raftState, snapshot;
-  if (DecodePersistFile(raw, raftState, snapshot)) {
-    return raftState;
-  }
-  return "";
-}
-
-std::string Persister::ReadSnapshot() {
-  std::lock_guard<std::mutex> lg(m_mtx);
-  std::string raw;
-  ReadWholeFile(m_persistFileName, raw);
-  std::string raftState, snapshot;
-  if (DecodePersistFile(raw, raftState, snapshot)) {
-    return snapshot;
-  }
-  return "";
-}
-
-Persister::Persister(const int me)
-    : m_persistFileName("persist" + std::to_string(me) + ".txt"), m_raftStateSize(0) {
-  // 注意：这里不能清空已存在的持久化文件！
-  // 节点重启后要靠这个文件恢复状态（Raft::init -> readPersist / KvServer 构造 -> ReadSnapshot），
-  // 只在文件不存在时创建空文件。
-  int fd = ::open(m_persistFileName.c_str(), O_WRONLY | O_CREAT, 0644);
-  if (fd < 0) {
-    DPrintf("[func-Persister::Persister] create file %s error, errno:%d", m_persistFileName.c_str(), errno);
+  if (::access(m_checkpointFileName.c_str(), F_OK) == 0) {
+    std::string snapshot;
+    int64_t stateBytes = 0;
+    if (!ReadWholeFile(m_checkpointFileName, &raw)) {
+      Fatal("读 checkpoint 文件 " + m_checkpointFileName + " 失败：" + std::strerror(errno));
+    }
+    if (!DecodeCheckpoint(raw, &m_restoredState, &snapshot, &stateBytes)) {
+      // checkpoint 是原子写的（临时文件 + fsync + rename），正常不可能读到写了一半的内容；
+      // 读不懂多半是旧版本的文件格式或者文件被破坏，宁可拒绝启动也不能当成空状态接着跑（那等于丢掉全部数据）
+      Fatal("checkpoint 文件 " + m_checkpointFileName + " 的内容无法识别（大小 " + std::to_string(raw.size()) +
+            " 字节）。旧版本格式的持久化文件不能直接沿用，请在停掉节点后清掉再启动");
+    }
+    m_checkpointStateBytes = stateBytes;
+    m_snapshot = std::make_shared<const std::string>(std::move(snapshot));
+    m_segment = m_restoredState.wal_segment();
+    m_nextSeq = m_restoredState.last_wal_seq() + 1;
   } else {
+    // 全新节点：空状态。votedFor 的默认值是 0，必须显式置成 -1（没有投过票）
+    m_restoredState = raftPersistProctoc::RaftState();
+    m_restoredState.set_voted_for(-1);
+    m_snapshot = std::make_shared<const std::string>();
+    m_segment = 0;
+    m_nextSeq = 1;
+  }
+
+  // ---- 回放当前 WAL 段 ----
+  const std::string walName = SegmentName(m_base, m_segment);
+  raw.clear();
+  if (::access(walName.c_str(), F_OK) == 0 && !ReadWholeFile(walName, &raw)) {
+    Fatal("读 WAL 文件 " + walName + " 失败：" + std::strerror(errno));
+  }
+  uint64_t lastSeq = m_nextSeq - 1;
+  size_t validBytes = 0;
+  if (!raw.empty()) {
+    if (!ReplaySegment(raw, m_nextSeq, &m_restoredState, &lastSeq, &validBytes)) {
+      // WAL 只追加：读不出来的那条一定是最后一个进程留下的半截记录（写到一半时进程被杀 / 机器掉电）。
+      // 它表达的状态从没对外应答过，直接丢掉是安全的。把文件截到这里，新记录从这里接着写
+      std::fprintf(stderr, "[Persister] %s 的尾部有读不出来的记录（第 %llu 条起，%zu 字节），已截掉\n", walName.c_str(),
+                    static_cast<unsigned long long>(lastSeq + 1), raw.size() - validBytes);
+      if (::truncate(walName.c_str(), static_cast<off_t>(validBytes)) != 0) {
+        Fatal("截断 WAL 文件 " + walName + " 失败：" + std::strerror(errno));
+      }
+    }
+  }
+  // 回放出来的记录都已经落盘
+  m_nextSeq = lastSeq + 1;
+  m_durableSeq = m_writtenSeq = lastSeq;
+
+  // ---- 清理 ----
+  // checkpoint 的临时文件：上一个进程在做 checkpoint 时被杀留下的
+  ::unlink((m_checkpointFileName + ".tmp").c_str());
+  const std::vector<std::string> others = ListOtherSegments(m_base, m_segment);
+  // checkpoint 不存在却留着别的 WAL 段：说明 checkpoint 文件丢了（它被删掉之前至少已经换过一段）。
+  // 只回放第 0 段会丢掉后面的全部数据，拒绝启动
+  if (::access(m_checkpointFileName.c_str(), F_OK) != 0 && !others.empty()) {
+    Fatal("没有 checkpoint 文件 " + m_checkpointFileName + "，却存在 WAL 段 " + others.front() +
+          "：checkpoint 文件可能丢了，只回放第 0 段会丢掉后面的全部数据，拒绝启动");
+  }
+  for (const std::string& name : others) {
+    // 换段时旧段在新 checkpoint 落盘之后才删，进程恰好死在两者之间就会留下旧段。内容已全部在 checkpoint 里
+    ::unlink(name.c_str());
+  }
+
+  if (!OpenSegment(m_segment)) {
+    Fatal("打开 WAL 文件 " + SegmentName(m_base, m_segment) + " 失败：" + std::strerror(errno));
+  }
+}
+
+bool Persister::OpenSegment(uint64_t segment) {
+  const std::string name = SegmentName(m_base, segment);
+  int fd = ::open(name.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    const int saved = errno;
     ::close(fd);
+    errno = saved;
+    return false;
   }
-  // 启动时读一次快照进缓存，SaveRaftState 时才能原样保留
-  std::string raw;
-  ReadWholeFile(m_persistFileName, raw);
-  std::string raftState, snapshot;
-  if (DecodePersistFile(raw, raftState, snapshot)) {
-    m_snapshotCache = snapshot;
+  if (!FsyncDir()) {
+    const int saved = errno;
+    ::close(fd);
+    errno = saved;
+    return false;
   }
+  m_walFd = fd;
+  m_segment = segment;
+  m_walBytesWritten = st.st_size;
+  return true;
+}
+
+uint64_t Persister::Enqueue(WriteRequest&& request) {
+  std::lock_guard<std::mutex> lg(m_mutex);
+  // 序号在锁里分配：按入队顺序单调递增，写线程按这个顺序处理。
+  // checkpoint 不占序号：它记录的是"排在自己之前的最后一个记录序号"，新段里的记录从下一个序号接着排
+  const uint64_t seq = m_nextSeq;
+  if (request.kind == WriteRequest::kRecord) {
+    request.record.set_seq(seq);
+    m_nextSeq = seq + 1;
+  } else {
+    request.uptoSeq = seq - 1;
+  }
+  m_queue.push_back(std::move(request));
+  m_cv.notify_one();
+  return seq;
+}
+
+uint64_t Persister::AppendLog(int firstIndex, bool truncate, const std::vector<raftRpcProctoc::LogEntry>& entries) {
+  raftPersistProctoc::WalRecord record;
+  record.set_type(truncate ? raftPersistProctoc::WalRecord::TRUNCATE_APPEND : raftPersistProctoc::WalRecord::APPEND);
+  record.set_first_index(firstIndex);
+  for (const auto& entry : entries) {
+    *record.add_entries() = entry;
+  }
+  WriteRequest request;
+  request.kind = WriteRequest::kRecord;
+  request.record = std::move(record);
+  return Enqueue(std::move(request));
+}
+
+uint64_t Persister::SaveTermVote(int currentTerm, int votedFor) {
+  raftPersistProctoc::WalRecord record;
+  record.set_type(raftPersistProctoc::WalRecord::TERM_VOTE);
+  record.set_term(currentTerm);
+  record.set_voted_for(votedFor);
+  WriteRequest request;
+  request.kind = WriteRequest::kRecord;
+  request.record = std::move(record);
+  return Enqueue(std::move(request));
+}
+
+void Persister::SaveCheckpoint(const raftPersistProctoc::RaftState& state, std::string snapshot) {
+  WriteRequest request;
+  request.kind = WriteRequest::kCheckpoint;
+  request.checkpointState = state;
+  // 快照只留一份：队列里的请求和 m_snapshot 共享它。m_snapshot 要在返回之前就更新好——
+  // leader 给落后节点发快照时读的就是它，要和 raft 层的快照边界（已经更新了）对得上
+  request.snapshot = std::make_shared<const std::string>(std::move(snapshot));
+  {
+    std::lock_guard<std::mutex> lg(m_mutex);
+    m_snapshot = request.snapshot;
+  }
+  Enqueue(std::move(request));
+}
+
+bool Persister::WaitDurable(uint64_t seq, int timeoutMs) {
+  std::unique_lock<std::mutex> lk(m_mutex);
+  return m_durableCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this, seq]() { return m_durableSeq >= seq; });
+}
+
+uint64_t Persister::LastDurableSeq() {
+  std::lock_guard<std::mutex> lg(m_mutex);
+  return m_durableSeq;
+}
+
+int64_t Persister::RaftStateBytes() {
+  std::lock_guard<std::mutex> lg(m_mutex);
+  return m_checkpointStateBytes + m_walBytes;
+}
+
+std::shared_ptr<const std::string> Persister::ReadSnapshot() {
+  std::lock_guard<std::mutex> lg(m_mutex);
+  return m_snapshot;
+}
+
+void Persister::WriterLoop() {
+  std::vector<WriteRequest> batch;
+  for (;;) {
+    // 取一批，遇到 checkpoint 为止（含）。checkpoint 之后的记录属于新的 WAL 段，留给下一批
+    {
+      std::unique_lock<std::mutex> lk(m_mutex);
+      m_cv.wait(lk, [this]() { return m_stopping || !m_queue.empty(); });
+      if (m_stopping && m_queue.empty()) {
+        break;
+      }
+      batch.reserve(m_queue.size());
+      while (!m_queue.empty()) {
+        WriteRequest& front = m_queue.front();
+        const bool isCheckpoint = front.kind == WriteRequest::kCheckpoint;
+        batch.push_back(std::move(front));
+        m_queue.pop_front();
+        if (isCheckpoint) {
+          break;
+        }
+      }
+    }
+
+    uint64_t maxSeq = 0;
+    bool checkpointed = false;
+    for (WriteRequest& request : batch) {
+      if (request.kind == WriteRequest::kRecord) {
+        if (!WriteRecord(request.record)) {
+          Fatal(std::string("写 WAL 失败：") + std::strerror(errno));
+        }
+        maxSeq = std::max(maxSeq, request.record.seq());
+      } else {
+        if (!WriteCheckpoint(request)) {
+          Fatal(std::string("写 checkpoint 失败：") + std::strerror(errno));
+        }
+        maxSeq = std::max(maxSeq, request.uptoSeq);
+        checkpointed = true;
+      }
+    }
+    batch.clear();
+    {
+      std::lock_guard<std::mutex> lg(m_mutex);
+      m_writtenSeq = std::max(m_writtenSeq, maxSeq);
+    }
+    if (checkpointed) {
+      NotifyDurable();
+      continue;  // WriteCheckpoint 里已经 fsync 过，并且把 uptoSeq 之前的记录都标成已落盘
+    }
+    if (m_fsyncMode == FsyncMode::kInterval) {
+      // 后面还有请求在排队，且距上次 fsync 不到一个间隔：先不 fsync，继续写，攒到下一个间隔一次刷出去
+      std::lock_guard<std::mutex> lg(m_mutex);
+      if (!m_queue.empty() &&
+          std::chrono::steady_clock::now() - m_lastFsyncTime < std::chrono::milliseconds(m_fsyncIntervalMs)) {
+        continue;
+      }
+    }
+    SyncWAL();
+    NotifyDurable();
+  }
+  // 退出前把已经 write 但还没 fsync 的刷出去
+  SyncWAL();
+}
+
+void Persister::NotifyDurable() {
+  if (m_onDurable) {
+    m_onDurable();
+  }
+}
+
+bool Persister::WriteRecord(const raftPersistProctoc::WalRecord& record) {
+  std::string body;
+  if (!record.SerializeToString(&body)) {
+    errno = EINVAL;
+    return false;
+  }
+  std::string frame;
+  frame.reserve(8 + body.size());
+  PutBE32(&frame, static_cast<uint32_t>(body.size()));
+  PutBE32(&frame, Crc32(body.data(), body.size()));
+  frame += body;
+  if (!WriteAll(m_walFd, frame.data(), frame.size())) {
+    return false;
+  }
+  m_walBytesWritten += static_cast<int64_t>(frame.size());
+  return true;
+}
+
+bool Persister::WriteCheckpoint(const WriteRequest& request) {
+  raftPersistProctoc::RaftState state = request.checkpointState;  // 这个 checkpoint 之后的记录从新的一段开始写
+  state.set_wal_segment(m_segment + 1);
+  state.set_last_wal_seq(request.uptoSeq);
+  std::string body;
+  if (!state.SerializeToString(&body)) {
+    errno = EINVAL;
+    return false;
+  }
+  std::string file;
+  file.reserve(8 + body.size() + request.snapshot->size());
+  file.append(kCheckpointMagic, 4);
+  PutLE32(&file, static_cast<uint32_t>(body.size()));
+  file += body;
+  file += *request.snapshot;
+
+  // 原子落盘：写临时文件 -> fsync -> rename -> fsync 目录。
+  // 崩溃时要么是旧 checkpoint、要么是完整的新 checkpoint；raftstate 和快照在同一个文件里，永远是配对的
+  const std::string tmpName = m_checkpointFileName + ".tmp";
+  const int fd = ::open(tmpName.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return false;
+  }
+  bool ok = WriteAll(fd, file.data(), file.size()) && ::fsync(fd) == 0;
+  const int saved = errno;
+  ::close(fd);
+  errno = saved;
+  if (ok) {
+    ok = ::rename(tmpName.c_str(), m_checkpointFileName.c_str()) == 0 && FsyncDir();
+  }
+
+  // 新 checkpoint 已经落盘：换到新的一段，之后再把旧段删掉（顺序不能反：新段建好之前删旧段，
+  // 中间崩溃的话 checkpoint 指向的段还不存在）
+  if (ok) {
+    const uint64_t oldSegment = m_segment;
+    ::close(m_walFd);
+    m_walFd = -1;
+    m_walBytesWritten = 0;
+    ok = OpenSegment(m_segment + 1);
+    if (ok) {
+      ::unlink(SegmentName(m_base, oldSegment).c_str());
+    }
+  }
+  if (!ok) {
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lg(m_mutex);
+    m_checkpointStateBytes = static_cast<int64_t>(body.size());
+    m_walBytes = 0;
+  }
+  // checkpoint 里包含 uptoSeq 及之前全部记录的状态，它们不用再等 WAL 的 fsync
+  MarkDurable(request.uptoSeq);
+  return true;
+}
+
+void Persister::SyncWAL() {
+  // fsync 可能要等几毫秒，不能拿着 m_mutex 做：raft 线程是持着 raft 锁来 AppendLog 的，
+  // 这里占着锁会让它们连 raft 锁一起卡在落盘上
+  uint64_t seq = 0;
+  {
+    std::lock_guard<std::mutex> lg(m_mutex);
+    if (m_writtenSeq <= m_durableSeq) {
+      return;
+    }
+    seq = m_writtenSeq;
+  }
+  // never：数据已经交给内核的页缓存，进程崩溃不丢，直接当它落盘了
+  if (m_fsyncMode != FsyncMode::kNever && ::fsync(m_walFd) != 0) {
+    Fatal(std::string("fsync WAL 失败：") + std::strerror(errno));
+  }
+  m_lastFsyncTime = std::chrono::steady_clock::now();
+  MarkDurable(seq);
+}
+
+void Persister::MarkDurable(uint64_t seq) {
+  std::lock_guard<std::mutex> lg(m_mutex);
+  if (seq > m_durableSeq) {
+    m_durableSeq = seq;
+    m_walBytes = m_walBytesWritten;
+    m_durableCv.notify_all();
+  }
+}
+
+[[noreturn]] void Persister::Fatal(const std::string& what) {
+  // 落盘出问题的节点不能继续对外服务：那等于把没落盘的数据当成"已经落盘"去应答，Raft 的安全性就没了。
+  // 只终止本节点，不删任何文件，现场留给人处理。
+  // 用 _Exit 而不是 abort：这是环境/磁盘的问题，不是内存错误，不需要 core；
+  // 退出码统一成 kFatalExitCode，外面（启动脚本、监管程序）好把它和断言失败、被信号杀死区分开
+  std::fprintf(stderr, "\n[Persister] %s\n[Persister] 进程终止（退出码 %d）\n", what.c_str(), kFatalExitCode);
+  std::fflush(stderr);
+  std::_Exit(kFatalExitCode);
 }

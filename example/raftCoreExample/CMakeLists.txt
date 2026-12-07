@@ -37,3 +37,9 @@ target_link_libraries(kvBigValueTest skip_list_on_raft protobuf boost_serializat
 set(SRC_LIST6 kvPartitionTest.cpp)
 add_executable(kvPartitionTest ${src_raftClerk} ${SRC_LIST6} ${src_common})
 target_link_libraries(kvPartitionTest skip_list_on_raft protobuf boost_serialization)
+
+#################################
+# KV 命令行小工具：写 / 读一个 key，回归脚本拼场景用（t11）
+set(SRC_LIST7 kvCli.cpp)
+add_executable(kvCli ${src_raftClerk} ${SRC_LIST7} ${src_common})
+target_link_libraries(kvCli skip_list_on_raft protobuf boost_serialization)

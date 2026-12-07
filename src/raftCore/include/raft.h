@@ -1,23 +1,20 @@
 #ifndef RAFT_H
 #define RAFT_H
 
-#include <boost/serialization/string.hpp>
-#include <boost/serialization/vector.hpp>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <atomic>
 #include <string>
 #include <thread>
-#include <tuple>
 #include <vector>
 #include "ApplyMsg.h"
 #include "Persister.h"
 #include "boost/any.hpp"
-#include "boost/serialization/serialization.hpp"
 #include "config.h"
 #include "monsoon.h"
 #include "raftRpcUtil.h"
@@ -109,12 +106,20 @@ class Raft : public raftRpcProctoc::raftRpc {
   // 协程
   std::unique_ptr<monsoon::IOManager> m_ioManager = nullptr;
 
-  // 上次落盘的状态签名：(term, votedFor, 快照Index, 快照Term, 日志条数, 末条日志Index, 末条日志Term)
-  // persist() 用它跳过无状态变化的落盘：心跳 AE 与被拒投票不再触发全量序列化重写（消除 IO 放大）
-  std::tuple<int, int, int, int, int, int, int> m_lastPersistedSig{-1, -2, -1, -1, -1, -1, -1};
+  // ---- 持久化（Persister：checkpoint + WAL，落盘在它自己的写线程里做） ----
+  // 最近一条入队的 WAL 记录序号。改了持久化状态的 RPC 要等它落盘之后才能应答（持锁读写）
+  uint64_t m_lastPersistSeq = 0;
+  // 本地已经落盘的最后一条日志的下标。leader 统计提交点时，自己这一票要等日志落盘之后才算：
+  // 日志还在内存里就把自己算进多数派，万一此时崩溃，这条"已提交"的日志可能在任何节点上都没有落盘。
+  // 由持久化写线程的回调推进（onWALDurable）
+  int m_durableLogIndex = 0;
 
  public:
-  void AppendEntries1(const raftRpcProctoc::AppendEntriesArgs *args, raftRpcProctoc::AppendEntriesReply *reply);
+  // 处理一次 AppendEntries / RequestVote。返回值是应答之前必须等到落盘的 WAL 记录序号（0 = 不用等）。
+  // 请求会改动持久化状态（任期、日志、投票）而当前又在网络线程上时，会把 handler 转交业务线程池
+  //（RpcProvider::DeferToWorkerPool）并直接返回 0：等落盘会阻塞，不能占着网络线程
+  uint64_t AppendEntries1(const raftRpcProctoc::AppendEntriesArgs *args, raftRpcProctoc::AppendEntriesReply *reply);
+  uint64_t RequestVote1(const raftRpcProctoc::RequestVoteArgs *args, raftRpcProctoc::RequestVoteReply *reply);
   void applierTicker();
   void doElection();
   /**
@@ -155,32 +160,23 @@ class Raft : public raftRpcProctoc::raftRpc {
   void leaderSendSnapShot(int server);
   void leaderUpdateCommitIndex();
   bool matchLog(int logIndex, int logTerm);
-  void persist();
-  /**
-   * \brief 快照落盘（Snapshot / InstallSnapshot 接收端共用，持锁调用）：
-   * 快照路径必须成对写 raftstate+snapshot（persist 只调 SaveRaftState，快照字节会丢），
-   * 写盘后同步更新 m_lastPersistedSig，否则下一次 persist() 会因签名滞后多做一次全量写盘
-   */
-  void persistSnapshot(const std::string& snapshot);
-  void RequestVote(const raftRpcProctoc::RequestVoteArgs *args, raftRpcProctoc::RequestVoteReply *reply);
   bool UpToDate(int index, int term);
   int getLastLogIndex();
   int getLastLogTerm();
   void getLastLogIndexAndTerm(int *lastLogIndex, int *lastLogTerm);
   int getLogTermFromLogIndex(int logIndex);
-  int GetRaftStateSize();
+  int64_t GetRaftStateSize();
   int getSlicesIndexFromLogIndex(int logIndex);
 
   bool sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVoteArgs> args,
-                       std::shared_ptr<raftRpcProctoc::RequestVoteReply> reply, std::shared_ptr<int> votedNum);
+                       std::shared_ptr<raftRpcProctoc::RequestVoteReply> reply, std::shared_ptr<int> votedNum,
+                       uint64_t voteSeq);
   bool sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProctoc::AppendEntriesArgs> args,
                          std::shared_ptr<raftRpcProctoc::AppendEntriesReply> reply);
 
   // rf.applyChan <- msg //不拿锁执行  可以单独创建一个线程执行，但是为了同意使用std:thread
   // ，避免使用pthread_create，因此专门写一个函数来执行
   void pushMsgToKvServer(ApplyMsg msg);
-  void readPersist(std::string data);
-  std::string persistData();
 
   void Start(Op command, int *newLogIndex, int *newLogTerm, bool *isLeader);
 
@@ -236,41 +232,29 @@ class Raft : public raftRpcProctoc::raftRpc {
   bool IsLeader() const { return m_status.load(std::memory_order_relaxed) == Leader; }
 
  private:
-  /// 当前可持久化状态的签名：(term, votedFor, 快照Index, 快照Term, 日志条数, 末条日志Index, 末条日志Term)。
-  /// persist()/persistSnapshot() 用它与 m_lastPersistedSig 比对做落盘去重。持锁调用
-  std::tuple<int, int, int, int, int, int, int> computePersistSig();
+  // ---- 持久化辅助，都持 m_mtx 调用：只把记录放进 Persister 的队列就返回，不做 IO ----
+  // (m_currentTerm, m_votedFor) 变了，记一条 TERM_VOTE，返回记录序号
+  uint64_t persistTermVote();
+  // m_logs 即将从 firstIndex 起被改写（参数含义同 Persister::AppendLog），记一条日志记录，返回记录序号
+  uint64_t persistLogAppend(int firstIndex, bool truncate, const std::vector<raftRpcProctoc::LogEntry> &entries);
+  // 当前完整的 raft 状态（做 checkpoint 用）
+  raftPersistProctoc::RaftState checkpointStateLocked() const;
+  // 做一个 checkpoint：调用前内存里的日志已经按快照边界截好，snapshot 是状态机快照字节。异步执行，不用等：
+  // checkpoint 落盘之前崩溃，恢复出来的是做快照之前的状态，同样正确
+  void persistCheckpoint(std::string snapshot);
+
+  // ---- 持久化写线程的回调（Persister::SetOnDurable；在写线程上执行，不持 Persister 的锁） ----
+  // WAL 里又有记录落盘了：自己是 leader 就重算提交点（自己的一票要等日志落盘才计入）。
+  // 客户端的写、leader 当选后追加的 no-op 都靠它提交
+  void onWALDurable();
+  // 持锁调用：入队的记录全都落盘了，就把 m_durableLogIndex 推到本地日志末尾
+  void advanceDurableIndexLocked();
 
   // ---- 持锁调用的 lease / CheckQuorum 辅助 ----
   // 过半 follower（不含自己）在 window 这段时间内确认过本任期的心跳
   bool quorumAckedWithin(std::chrono::milliseconds window, std::chrono::steady_clock::time_point now);
   // 记下 follower 对本任期（term）心跳的确认，sendTime 是那次 AE 的发送时刻
   void recordLeaderAckLocked(int server, int term, std::chrono::steady_clock::time_point sendTime);
-
-  // for persist
-
-  class BoostPersistRaftNode {
-   public:
-    friend class boost::serialization::access;
-    // When the class Archive corresponds to an output archive, the
-    // & operator is defined similar to <<.  Likewise, when the class Archive
-    // is a type of input archive the & operator is defined similar to >>.
-    template <class Archive>
-    void serialize(Archive &ar, const unsigned int version) {
-      ar &m_currentTerm;
-      ar &m_votedFor;
-      ar &m_lastSnapshotIncludeIndex;
-      ar &m_lastSnapshotIncludeTerm;
-      ar &m_logs;
-    }
-    int m_currentTerm;
-    int m_votedFor;
-    int m_lastSnapshotIncludeIndex;
-    int m_lastSnapshotIncludeTerm;
-    std::vector<std::string> m_logs;
-    std::unordered_map<std::string, int> umap;
-
-   public:
-  };
 };
 
 #endif  // RAFT_H

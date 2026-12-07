@@ -6,9 +6,10 @@ cmake-build-debug/
 bin/
 lib/
 
-# 运行时生成：节点配置与持久化文件
+# 运行时生成：节点配置与持久化文件（checkpoint persist*.txt、WAL 段 persist*.wal.*）
 test.conf
 persist*.txt
+persist*.wal.*
 
 *.out
 *.a

@@ -2,7 +2,8 @@
 # 性能测试：3 节点集群，4 并发客户端线程，纯读 / 纯写 / 混合(80% 读) 各 3 轮，每轮 10 秒。
 # 用法：bash scripts/bench.sh          （先编译出 bin/；可选环境变量 BIN、WORK，同 regress.sh）
 #
-# 注意：写路径每次写都要同步落盘两轮，纯写延迟基本等于 2 x (一次落盘耗时)。
+# 注意：默认落盘策略（KVRAFT_FSYNC=always）下，一次写要等 WAL 记录 fsync 之后才应答（leader 自己的一份、
+#       follower 的一份），纯写延迟主要取决于一次 fsync 的耗时。
 #       所以脚本一开始先测磁盘 fsync 延迟——不同机器 / 不同时刻的写性能数字只有在 fsync 延迟相同时才可比。
 # 流程：预热阶段先把 100 个 key 全部写成有值，之后的读都是读存在的 key。
 set -u
@@ -19,7 +20,8 @@ pkill -9 -x raftCoreRun 2>/dev/null
 pkill -9 -x benchMain 2>/dev/null
 sleep 1
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" .
-rm -f persist*.txt test.conf
+# 持久化文件：checkpoint（persist*.txt）和 WAL 段（persist*.wal.*）
+rm -f persist*.txt persist*.txt.tmp persist*.wal.* test.conf
 setsid ./raftCoreRun -n 3 -f test.conf > bench_cluster.log 2>&1 < /dev/null &
 # 等集群选出 leader 再开始压测（判据同 regress.sh 的 WAIT_READY：三节点 term 相同且投给同一个节点），最多等 30 秒。
 # 原来是固定 sleep 14；节点启动改成配置文件就绪协议之后约 1 秒可用，不必再等那么久

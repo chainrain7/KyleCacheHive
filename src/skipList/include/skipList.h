@@ -1,29 +1,24 @@
 // skiplist.h: 跳表 KV 存储引擎（Raft 状态机的底层存储）
-// 整表一把读写锁（读共享 / 写独占）+ thread_local 随机层数引擎 + boost text archive 快照序列化
+// 整表一把读写锁（读共享 / 写独占）+ thread_local 随机层数引擎。
+// 序列化不在这里做：KvServer 用 for_each 取出全部 kv 生成 protobuf 快照，用 reload_sorted 把快照整体装回来
 // 层数概率 p 可配（默认 0.25，同 Redis / LevelDB）：每多升一层的概率是 p。
 
 #ifndef SKIPLIST_H
 #define SKIPLIST_H
 
-#include <boost/archive/text_iarchive.hpp>
-#include <boost/archive/text_oarchive.hpp>
-#include <boost/serialization/string.hpp>
-#include <boost/serialization/vector.hpp>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <random>
 #include <shared_mutex>
-#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "config.h"
-
-static std::string delimiter = ":";
 
 // Class template to implement node
 template <typename K, typename V>
@@ -73,7 +68,6 @@ template <typename K, typename V>
 K Node<K, V>::get_key() const {
   return key;
 };
-
 template <typename K, typename V>
 V Node<K, V>::get_value() const {
   return value;
@@ -81,23 +75,6 @@ V Node<K, V>::get_value() const {
 template <typename K, typename V>
 void Node<K, V>::set_value(V value) {
   this->value = value;
-};
-// Class template to implement node
-template <typename K, typename V>
-class SkipListDump {
- public:
-  friend class boost::serialization::access;
-
-  template <class Archive>
-  void serialize(Archive &ar, const unsigned int version) {
-    ar &keyDumpVt_;
-    ar &valDumpVt_;
-  }
-  std::vector<K> keyDumpVt_;
-  std::vector<V> valDumpVt_;
-
- public:
-  void insert(const Node<K, V> &node);
 };
 // Class template for Skip list
 template <typename K, typename V>
@@ -114,13 +91,16 @@ class SkipList {
   bool search_element(K, V &value);
   void delete_element(K);
   void insert_set_element(K &, V &);
-  std::string dump_file();
-  void load_file(const std::string &dumpStr);
   int size();
+  // 按 key 升序对每个元素调用一次 fn
+  void for_each(const std::function<void(const K &, const V &)> &fn);
+  // 清空
+  void clear();
+  // 用 items 整体替换当前内容。items 必须按 key 升序、没有重复的 key（状态机快照就是这个顺序）
+  void reload_sorted(const std::vector<std::pair<K, V>> &items);
 
  private:
-  void get_key_value_from_string(const std::string &str, std::string *key, std::string *value);
-  bool is_valid_string(const std::string &str);
+  void clearLocked();
 
  private:
   // Maximum level of the skip list
@@ -134,10 +114,6 @@ class SkipList {
 
   // pointer to header node
   Node<K, V> *_header;
-
-  // file operator
-  std::ofstream _file_writer;
-  std::ifstream _file_reader;
 
   // skiplist current element count
   int _element_count;
@@ -251,65 +227,60 @@ void SkipList<K, V>::display_list() {
   }
 }
 
-// Dump data in memory to file
-// 加锁约定：dump_file / search_element / size 持共享锁；insert / delete 持独占锁；
-// load_file 不加外层锁（内部逐条 insert_element 已独占加锁，shared_mutex 不可重入）
+// 加锁约定：search_element / size / for_each 持共享锁；insert / delete 持独占锁；
+// clear / reload_sorted 整体持独占锁
 template <typename K, typename V>
-std::string SkipList<K, V>::dump_file() {
+void SkipList<K, V>::for_each(const std::function<void(const K &, const V &)> &fn) {
   std::shared_lock<std::shared_mutex> lock(_mtx);
-  // std::cout << "dump_file-----------------" << std::endl;
-  //
-  //
-  // _file_writer.open(STORE_FILE);
-  Node<K, V> *node = this->_header->forward[0];
-  SkipListDump<K, V> dumper;
-  while (node != nullptr) {
-    dumper.insert(*node);
-    // _file_writer << node->get_key() << ":" << node->get_value() << "\n";
-    // std::cout << node->get_key() << ":" << node->get_value() << ";\n";
-    node = node->forward[0];
+  for (Node<K, V> *node = _header->forward[0]; node != nullptr; node = node->forward[0]) {
+    fn(node->get_key(), node->get_value());
   }
-  std::stringstream ss;
-  boost::archive::text_oarchive oa(ss);
-  oa << dumper;
-  return ss.str();
-  // _file_writer.flush();
-  // _file_writer.close();
 }
 
-// Load data from disk
+// 持锁调用。清空之后表头留着，其余节点全部释放
 template <typename K, typename V>
-void SkipList<K, V>::load_file(const std::string &dumpStr) {
-  // 注意：不得在此加外层锁：本函数内部逐条调用 insert_element，其内部已独占加锁，
-  // shared_mutex 不可重入，外层再加锁会自锁死。调用方应保证不加锁调用本函数。
-  // _file_reader.open(STORE_FILE);
-  // std::cout << "load_file-----------------" << std::endl;
-  // std::string line;
-  // std::string* key = new std::string();
-  // std::string* value = new std::string();
-  // while (getline(_file_reader, line)) {
-  //     get_key_value_from_string(line, key, value);
-  //     if (key->empty() || value->empty()) {
-  //         continue;
-  //     }
-  //     // Define key as int type
-  //     insert_element(stoi(*key), *value);
-  //     std::cout << "key:" << *key << "value:" << *value << std::endl;
-  // }
-  // delete key;
-  // delete value;
-  // _file_reader.close();
-
-  if (dumpStr.empty()) {
-    return;
+void SkipList<K, V>::clearLocked() {
+  // 沿第 0 层逐个删除。不能递归删除：递归深度等于节点数，元素一多就爆栈
+  Node<K, V> *cur = _header->forward[0];
+  while (cur != nullptr) {
+    Node<K, V> *next = cur->forward[0];
+    delete cur;
+    cur = next;
   }
-  SkipListDump<K, V> dumper;
-  std::stringstream iss(dumpStr);
-  boost::archive::text_iarchive ia(iss);
-  ia >> dumper;
-  for (int i = 0; i < dumper.keyDumpVt_.size(); ++i) {
-    // 注意：这里第二个参数必须是 valDumpVt_，恢复时误用 keyDumpVt_ 会导致所有 value 变成 key
-    insert_element(dumper.keyDumpVt_[i], dumper.valDumpVt_[i]);
+  for (int i = 0; i <= _max_level; i++) {
+    _header->forward[i] = nullptr;
+  }
+  _skip_list_level = 0;
+  _element_count = 0;
+}
+
+template <typename K, typename V>
+void SkipList<K, V>::clear() {
+  std::unique_lock<std::shared_mutex> lock(_mtx);
+  clearLocked();
+}
+
+template <typename K, typename V>
+void SkipList<K, V>::reload_sorted(const std::vector<std::pair<K, V>> &items) {
+  std::unique_lock<std::shared_mutex> lock(_mtx);
+  clearLocked();
+  // 元素按 key 升序到来，每个新节点都接在当前各层的末尾：update[i] 记着第 i 层目前的最后一个节点。
+  // 不能逐条调 insert_element：那是从头查找，装 n 个元素要 n*n/2 步
+  Node<K, V> *update[_max_level + 1];
+  for (int i = 0; i <= _max_level; i++) {
+    update[i] = _header;
+  }
+  _element_count = static_cast<int>(items.size());
+  for (const auto &item : items) {
+    const int level = get_random_level();
+    Node<K, V> *node = create_node(item.first, item.second, level);
+    for (int i = 0; i <= level; i++) {
+      update[i]->forward[i] = node;
+      update[i] = node;  // node->forward[i] 构造时已置空
+    }
+    if (level > _skip_list_level) {
+      _skip_list_level = level;
+    }
   }
 }
 
@@ -318,26 +289,6 @@ template <typename K, typename V>
 int SkipList<K, V>::size() {
   std::shared_lock<std::shared_mutex> lock(_mtx);
   return _element_count;
-}
-
-template <typename K, typename V>
-void SkipList<K, V>::get_key_value_from_string(const std::string &str, std::string *key, std::string *value) {
-  if (!is_valid_string(str)) {
-    return;
-  }
-  *key = str.substr(0, str.find(delimiter));
-  *value = str.substr(str.find(delimiter) + 1, str.length());
-}
-
-template <typename K, typename V>
-bool SkipList<K, V>::is_valid_string(const std::string &str) {
-  if (str.empty()) {
-    return false;
-  }
-  if (str.find(delimiter) == std::string::npos) {
-    return false;
-  }
-  return true;
 }
 
 // Delete element from skip list
@@ -446,12 +397,6 @@ bool SkipList<K, V>::search_element(K key, V &value) {
   return false;
 }
 
-template <typename K, typename V>
-void SkipListDump<K, V>::insert(const Node<K, V> &node) {
-  keyDumpVt_.emplace_back(node.get_key());
-  valDumpVt_.emplace_back(node.get_value());
-}
-
 // construct skip list
 template <typename K, typename V>
 SkipList<K, V>::SkipList(int max_level, double p) {
@@ -468,13 +413,6 @@ SkipList<K, V>::SkipList(int max_level, double p) {
 
 template <typename K, typename V>
 SkipList<K, V>::~SkipList() {
-  if (_file_writer.is_open()) {
-    _file_writer.close();
-  }
-  if (_file_reader.is_open()) {
-    _file_reader.close();
-  }
-
   // 沿第 0 层逐个删除。不能递归删除：递归深度等于节点数，元素一多就爆栈
   Node<K, V> *cur = _header->forward[0];
   while (cur != nullptr) {

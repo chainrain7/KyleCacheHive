@@ -1,16 +1,16 @@
 #include "raft.h"
-#include <boost/archive/text_iarchive.hpp>
-#include <boost/archive/text_oarchive.hpp>
 #include <memory>
 #include "config.h"
+#include "rpcprovider.h"
 #include "util.h"
 
-void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpcProctoc::AppendEntriesReply* reply) {
+// 返回值：应答之前必须等到落盘的 WAL 记录序号（0 = 不用等），见 raft.h 里 AppendEntries1 的说明
+uint64_t Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpcProctoc::AppendEntriesReply* reply) {
   if (!m_initialized.load(std::memory_order_acquire)) {
     // init() 还没恢复出持久化状态，term 和日志都是未定义值，不能按正常流程处理。
     // 回"连接异常"应答：leader 忽略这一条（见 sendAppendEntries），下个心跳重试
     reply->set_appstate(Disconnected);
-    return;
+    return 0;
   }
   std::lock_guard<std::mutex> locker(m_mtx);
   reply->set_appstate(AppNormal);  // 能接收到代表网络是正常的
@@ -23,11 +23,14 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     reply->set_updatenextindex(-100);  // 论文中：让领导人可以及时更新自己
     DPrintf("[func-AppendEntries-rf{%d}] 拒绝了 因为Leader{%d}的term{%d}< rf{%d}.term{%d}\n", m_me, args->leaderid(),
             args->term(), m_me, m_currentTerm);
-    return;  // 注意从过期的领导人收到消息不要重设定时器
+    return 0;  // 注意从过期的领导人收到消息不要重设定时器
   }
-  //    Defer ec1([this]() -> void { this->persist(); });
-  //    //由于这个局部变量创建在锁之后，因此执行persist的时候应该也是拿到锁的.
-  DEFER { persist(); };  //由于这个局部变量创建在锁之后，因此执行persist的时候应该也是拿到锁的.
+  // 这条请求会改动持久化状态（任期或日志），应答之前要等它落盘，而等落盘会阻塞：
+  // 还在网络线程上就先把 handler 转交业务线程池（转交后本函数在线程池里从头重新执行）
+  if ((args->term() > m_currentTerm || args->entries_size() > 0) && RpcProvider::DeferToWorkerPool()) {
+    return 0;
+  }
+  uint64_t waitSeq = 0;
   if (args->term() > m_currentTerm) {
     // 三变 ,防止遗漏，无论什么时候都是三变
     // DPrintf("[func-AppendEntries-rf{%v} ] 变成follower且更新term 因为Leader{%v}的term{%v}> rf{%v}.term{%v}\n", rf.me,
@@ -35,6 +38,8 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     m_status = Follower;
     m_currentTerm = args->term();
     m_votedFor = -1;  // 这里设置成-1有意义，如果突然宕机然后上线理论上是可以投票的
+    // 任期变了要落盘：重启之后还按旧任期投票的话，同一任期里就可能投出两张票
+    waitSeq = persistTermVote();
     // 这里可不返回，应该改成让改节点尝试接收日志
     // 如果是领导人和candidate突然转到Follower好像也不用其他操作
     // 如果本来就是Follower，那么其term变化，相当于"不言自明"的换了追随的对象，因为原来的leader的term更小，是不会再接收其消息了
@@ -57,7 +62,7 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     reply->set_updatenextindex(getLastLogIndex() + 1);
     //  DPrintf("[func-AppendEntries-rf{%v}] 拒绝了节点{%v}，因为日志太新,args.PrevLogIndex{%v} >
     //  lastLogIndex{%v}，返回值：{%v}\n", rf.me, args.LeaderId, args.PrevLogIndex, rf.getLastLogIndex(), reply)
-    return;
+    return waitSeq;
   } else if (args->prevlogindex() < m_lastSnapshotIncludeIndex) {
     // 如果prevlogIndex还没有更上快照
     reply->set_success(false);
@@ -68,7 +73,7 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     // 注意：这里必须直接 return！原实现漏掉 return 会继续走下面的 matchLog 断言，
     // 断言失败会 std::exit 导致整个节点进程崩溃退出
     //  DPrintf("[func-AppendEntries-rf{%v}] 拒绝了节点{%v}，因为log太老，返回值：{%v}\n", rf.me, args.LeaderId, reply)
-    return;
+    return waitSeq;
   }
   //	本机日志有那么长：先做日志一致性检查，再处理 follower 日志与本次条目的冲突
   // 注意：这里目前当args.PrevLogIndex == rf.lastSnapshotIncludeIndex与不等的时候要分开考虑，可以看看能不能优化这块
@@ -98,12 +103,21 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
                       m_me, entry.logindex(), entry.logterm(), args->leaderid()));
       ++matched;
     }
-    if (conflict) {
-      // 第一条冲突条目的下标是 prevLogIndex + matched + 1：删掉它和它之后的全部本地日志
-      m_logs.resize(getSlicesIndexFromLogIndex(args->prevlogindex() + matched + 1));
-    }
-    for (int i = matched; i < args->entries_size(); ++i) {
-      m_logs.push_back(args->entries(i));
+    // 条目与本地日志完全一致（空心跳就是这种情况）：持久化状态没有变化，不用写 WAL，也就不用等落盘
+    if (conflict || matched < args->entries_size()) {
+      // 第一条冲突条目的下标是 prevLogIndex + matched + 1：删掉它和它之后的全部本地日志；
+      // 没有冲突的话，新条目接在本地日志末尾。两种情况日志都从 prevLogIndex + matched + 1 起被改写
+      std::vector<raftRpcProctoc::LogEntry> changed;
+      for (int i = matched; i < args->entries_size(); ++i) {
+        changed.push_back(args->entries(i));
+      }
+      waitSeq = persistLogAppend(args->prevlogindex() + matched + 1, conflict, changed);
+      if (conflict) {
+        m_logs.resize(getSlicesIndexFromLogIndex(args->prevlogindex() + matched + 1));
+      }
+      for (raftRpcProctoc::LogEntry& entry : changed) {
+        m_logs.push_back(entry);
+      }
     }
 
     // 带来了条目，本地日志就一定覆盖到最后一条：冲突的旧条目已删除、新条目已追加。
@@ -138,7 +152,8 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     //        rf.me,
     //                args.LeaderId, rf.getLastLogIndex(), reply)
 
-    return;
+    // 日志记录落盘之后才能回 success（见 Raft::AppendEntries）：leader 收到 success 就会把这一票算进提交点
+    return waitSeq;
   } else {
     // 优化
     // PrevLogIndex 长度合适，但是不匹配，因此往前寻找 矛盾的term的第一个元素
@@ -162,7 +177,7 @@ void Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raftRpc
     //        DPrintf("[func-AppendEntries-rf{%v}] 返回值: reply.UpdateNextIndex从{%v}优化到{%v}，优化了{%v}\n", rf.me,
     //                args.PrevLogIndex, reply.UpdateNextIndex, args.PrevLogIndex - reply.UpdateNextIndex) //
     //                很多都是优化了0
-    return;
+    return waitSeq;
   }
 
   // fmt.Printf("[func-AppendEntries,rf{%v}]:len(rf.logs):%v, rf.commitIndex:%v\n", rf.me, len(rf.logs), rf.commitIndex)
@@ -211,11 +226,14 @@ void Raft::doElection() {
 // 调用前必须持有 m_mtx
 void Raft::startElectionRound(bool isPreVote) {
   m_status = Candidate;
+  uint64_t voteSeq = 0;  // 自己投给自己的那条记录的序号（预投票轮不落盘，为 0）
   if (!isPreVote) {
     // 预投票拿到多数派支持，才真正开始选举：term+1、投自己、落盘
     m_currentTerm += 1;
     m_votedFor = m_me;  //即是自己给自己投，也避免candidate给同辈的candidate投
-    persist();
+    // 给自己投的票要先落盘再出去拉票（sendRequestVote 里等）：否则此刻崩溃，重启后不记得投过自己，
+    // 同一任期里可能再投给别人，一个任期就选出两个 leader
+    voteSeq = persistTermVote();
   }
   std::shared_ptr<int> votedNum = std::make_shared<int>(1);  // 使用 make_shared 函数初始化 !! 亮点
   //	重新设置定时器
@@ -240,7 +258,7 @@ void Raft::startElectionRound(bool isPreVote) {
     //使用匿名函数执行避免其拿到锁
 
     std::thread t(&Raft::sendRequestVote, this, i, requestVoteArgs, requestVoteReply,
-                  votedNum);  // 创建新线程并执行b函数，并传递参数
+                  votedNum, voteSeq);  // 创建新线程并执行b函数，并传递参数
     t.detach();
   }
 }
@@ -410,7 +428,7 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
     m_currentTerm = args->term();
     m_votedFor = -1;
     m_status = Follower;
-    persist();
+    persistTermVote();
   }
   m_status = Follower;
   m_lastResetElectionTime = now();
@@ -425,9 +443,8 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
     //        rf.lastSnapshotIncludeIndex)
     return;
   }
-  // 快照边界不高于状态机已应用水位时，状态机已应用过这批数据，向状态机安装过期快照会因跳表
-  // load_file 的 insert-only 语义把已删除的 key 复活（状态机回退），因此只有快照内容领先于
-  // 状态机已应用水位时才向状态机安装；
+  // 快照边界不高于状态机已应用水位时，状态机已经应用过这批（以及更往后的）数据，不向状态机安装：
+  // 状态机安装快照是整体替换，装一份更旧的状态等于状态机回退；
   // raft 元数据（截断日志/推进水位/落盘）始终采纳快照（论文 Fig13 语义），只有状态机安装被条件化
   const bool installToStateMachine = args->lastsnapshotincludeindex() > m_lastApplied;
   //截断日志，修改commitIndex和lastApplied
@@ -463,7 +480,12 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   //持久化
   DPrintf("[func-InstallSnapshot-rf{%d}] 收到 leader{%d} 的快照 lastsnapshotincludeindex{%d} term{%d}", m_me,
           args->leaderid(), args->lastsnapshotincludeindex(), args->term());
-  persistSnapshot(args->data());
+  // 新的 checkpoint（快照边界 + 截断后的日志 + 这份状态机快照）交给写线程异步落盘。
+  // 应答不用等它落盘：快照点及之前的日志早就是已提交的，当初提交时已经在多数派节点上落过盘；
+  // 现在崩溃只是丢掉这次安装、恢复成安装之前的状态，leader 发现它又落后了会重发快照。
+  // 而且写线程按顺序处理请求，这之后的 WAL 记录一定排在这次 checkpoint 之后才落盘，不会出现
+  // "新段的日志落盘了、checkpoint 却没有"的情况
+  persistCheckpoint(args->data());
 }
 
 void Raft::pushMsgToKvServer(ApplyMsg msg) { applyChan->Push(msg); }
@@ -535,7 +557,7 @@ void Raft::leaderSendSnapShot(int server) {
   args.set_term(m_currentTerm);
   args.set_lastsnapshotincludeindex(m_lastSnapshotIncludeIndex);
   args.set_lastsnapshotincludeterm(m_lastSnapshotIncludeTerm);
-  args.set_data(m_persister->ReadSnapshot());
+  args.set_data(*m_persister->ReadSnapshot());
   DPrintf("[func-leaderSendSnapShot-rf{%d}] 向节点{%d}发送快照 lastsnapshotincludeindex{%d} term{%d}", m_me, server,
           args.lastsnapshotincludeindex(), args.term());
 
@@ -557,7 +579,7 @@ void Raft::leaderSendSnapShot(int server) {
     m_currentTerm = reply.term();
     m_votedFor = -1;
     m_status = Follower;
-    persist();
+    persistTermVote();
     m_lastResetElectionTime = now();
     return;
   }
@@ -582,8 +604,11 @@ void Raft::leaderUpdateCommitIndex() {
   for (int index = getLastLogIndex(); index >= lowerBound; index--) {
     int sum = 0;
     for (int i = 0; i < m_peers.size(); i++) {
-      if (i == m_me || m_matchIndex[i] >= index) {
-        sum += 1;  // leader 自己的一票由 i==m_me 特判
+      // leader 自己的一票要等这条日志在本地落盘之后才算（m_durableLogIndex，由持久化写线程的回调推进，
+      // 见 onWALDurable）：
+      // follower 都是落盘之后才应答的，自己这一票的标准不能更松
+      if ((i == m_me && index <= m_durableLogIndex) || m_matchIndex[i] >= index) {
+        sum += 1;
       }
     }
     if (sum >= static_cast<int>(m_peers.size()) / 2 + 1 && getLogTermFromLogIndex(index) == m_currentTerm) {
@@ -671,46 +696,54 @@ bool Raft::matchLog(int logIndex, int logTerm) {
   // }
 }
 
-// 当前可持久化状态的签名：(term, votedFor, 快照Index, 快照Term, 日志条数, 末条日志Index, 末条日志Term)。
-// persist() 与 persistSnapshot() 共用它做落盘去重比对。持锁调用
-std::tuple<int, int, int, int, int, int, int> Raft::computePersistSig() {
-  return {m_currentTerm,
-          m_votedFor,
-          m_lastSnapshotIncludeIndex,
-          m_lastSnapshotIncludeTerm,
-          static_cast<int>(m_logs.size()),
-          m_logs.empty() ? 0 : m_logs.back().logindex(),
-          m_logs.empty() ? 0 : m_logs.back().logterm()};
+// ---- 持久化辅助（持 m_mtx 调用）。只把记录放进 Persister 的队列，落盘由它的写线程完成 ----
+
+uint64_t Raft::persistTermVote() { return m_lastPersistSeq = m_persister->SaveTermVote(m_currentTerm, m_votedFor); }
+
+uint64_t Raft::persistLogAppend(int firstIndex, bool truncate, const std::vector<raftRpcProctoc::LogEntry>& entries) {
+  return m_lastPersistSeq = m_persister->AppendLog(firstIndex, truncate, entries);
 }
 
-void Raft::persist() {
-  // Your code here (2C).
-  // 持久化去重：只有影响恢复正确性的状态（term/votedFor/快照边界/日志）发生变化时才写盘。
-  // 原实现每条心跳 AE / 每次被拒投票都会全量序列化重写 raft state 文件，IO 放大严重。
-  const auto sig = computePersistSig();
-  if (sig == m_lastPersistedSig) {
-    return;
+raftPersistProctoc::RaftState Raft::checkpointStateLocked() const {
+  raftPersistProctoc::RaftState state;
+  state.set_current_term(m_currentTerm);
+  state.set_voted_for(m_votedFor);
+  state.set_last_snapshot_include_index(m_lastSnapshotIncludeIndex);
+  state.set_last_snapshot_include_term(m_lastSnapshotIncludeTerm);
+  for (const raftRpcProctoc::LogEntry& entry : m_logs) {
+    *state.add_logs() = entry;
   }
-  auto data = persistData();
-  m_persister->SaveRaftState(data);
-  m_lastPersistedSig = sig;
+  return state;
 }
 
-// 快照路径（Snapshot / InstallSnapshot 接收端）专用：必须成对写 raftstate+snapshot，
-// 不能换成 persist()（它只调 SaveRaftState，快照字节会丢）。写盘后同步更新持久化签名，
-// 否则下一次 persist() 会因签名滞后于内存状态而多做一次全量写盘。持锁调用
-void Raft::persistSnapshot(const std::string& snapshot) {
-  const auto sig = computePersistSig();
-  m_persister->Save(persistData(), snapshot);
-  m_lastPersistedSig = sig;
+void Raft::persistCheckpoint(std::string snapshot) { m_persister->SaveCheckpoint(checkpointStateLocked(), std::move(snapshot)); }
+
+// 持久化写线程的回调（Persister::SetOnDurable）：WAL 里又有记录落盘了。
+// leader 统计提交点时自己的一票要等日志落盘才计入（m_durableLogIndex），所以每次落盘之后都重算一遍：
+// 客户端的写、leader 当选后追加的 no-op 都靠这里推进提交点，不依赖哪个 RPC handler 恰好来等
+void Raft::onWALDurable() {
+  std::lock_guard<std::mutex> lg(m_mtx);
+  advanceDurableIndexLocked();
+  if (m_status == Leader) {
+    leaderUpdateCommitIndex();  // 自己的一票可能刚生效
+  }
 }
 
-void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProctoc::RequestVoteReply* reply) {
+// 持锁调用。记录序号按入队顺序单调递增：最近一条入队的记录都落盘了，说明本地日志里的条目全都落盘了。
+// 还有记录没落盘就先不动，它们落盘之后写线程会再回调
+void Raft::advanceDurableIndexLocked() {
+  if (m_lastPersistSeq != 0 && m_persister->LastDurableSeq() >= m_lastPersistSeq) {
+    m_durableLogIndex = std::max(m_durableLogIndex, getLastLogIndex());
+  }
+}
+
+// 返回值：应答之前必须等到落盘的 WAL 记录序号（0 = 不用等），见 raft.h 里 RequestVote1 的说明
+uint64_t Raft::RequestVote1(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProctoc::RequestVoteReply* reply) {
   if (!m_initialized.load(std::memory_order_acquire)) {
     // 尚未就绪（含义同 AppendEntries1）：回 term=0 并拒绝，候选人把任期更小的应答直接丢弃（见 sendRequestVote）
     reply->set_term(0);
     reply->set_votegranted(false);
-    return;
+    return 0;
   }
   std::lock_guard<std::mutex> lg(m_mtx);
 
@@ -726,7 +759,7 @@ void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProct
     reply->set_term(m_currentTerm);
     reply->set_votestate(Voted);
     reply->set_votegranted(false);
-    return;
+    return 0;
   }
   if (args->isprevote()) {
     // 预投票（PreVote）：只表达"如果你的日志够新、这个 term 我愿意投你"的意见，
@@ -736,13 +769,13 @@ void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProct
       reply->set_term(m_currentTerm);
       reply->set_votestate(Expire);
       reply->set_votegranted(false);
-      return;
+      return 0;
     }
     if (!UpToDate(args->lastlogindex(), args->lastlogterm())) {
       reply->set_term(m_currentTerm);
       reply->set_votestate(Voted);
       reply->set_votegranted(false);
-      return;
+      return 0;
     }
     // 同一个预期任期内只预投给一个人。注意不能拿 m_votedFor 来判断：它记录的是当前任期的正式投票，
     // 稳定集群里每个 follower 都已经投给现任 leader，用它判断会让 leader 宕机后永远选不出新 leader
@@ -750,36 +783,39 @@ void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProct
       reply->set_term(m_currentTerm);
       reply->set_votestate(Voted);
       reply->set_votegranted(false);
-      return;
+      return 0;
     }
     m_preVoteTerm = args->term();
     m_preVotedFor = args->candidateid();
     reply->set_term(m_currentTerm);
     reply->set_votestate(Normal);
     reply->set_votegranted(true);
-    return;
+    return 0;
   }
 
-  DEFER {
-    //应该先持久化，再撤销lock（persist 内部有状态签名去重，无变化时不会真的写盘）
-    persist();
-  };
+  // 正式投票可能改动持久化状态（任期、投票对象），投出去之前要等它落盘，而等落盘会阻塞：
+  // 还在网络线程上就先把 handler 转交业务线程池（转交后本函数在线程池里从头重新执行）。
+  // 任期比自己的旧则一定被拒，什么都不用写
+  if (args->term() >= m_currentTerm && RpcProvider::DeferToWorkerPool()) {
+    return 0;
+  }
   //对args的term的三种情况分别进行处理，大于小于等于自己的term都是不同的处理
   // reason: 出现网络分区，该竞选者已经OutOfDate(过时）
   if (args->term() < m_currentTerm) {
     reply->set_term(m_currentTerm);
     reply->set_votestate(Expire);
     reply->set_votegranted(false);
-    return;
+    return 0;
   }
   // fig2:右下角，如果任何时候rpc请求或者响应的term大于自己的term，更新term，并变成follower
   if (args->term() > m_currentTerm) {
     //        DPrintf("[	    func-RequestVote-rf(%v)		] : 变成follower且更新term
     //        因为candidate{%v}的term{%v}> rf{%v}.term{%v}\n ", rf.me, args.CandidateId, args.Term, rf.me,
-    //        rf.currentTerm)
+    // rf.currentTerm)
     m_status = Follower;
     m_currentTerm = args->term();
     m_votedFor = -1;
+    persistTermVote();  // 任期变了就落盘；票给不给是下面的事
 
     //	重置定时器：收到leader的ae，开始选举，透出票
     //这时候更新了term之后，votedFor也要置为-1
@@ -796,28 +832,28 @@ void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProct
     if (args->lastlogterm() < lastLogTerm) {
       //                    DPrintf("[	    func-RequestVote-rf(%v)		] : refuse voted rf[%v] ,because
       //                    candidate_lastlog_term{%v} < lastlog_term{%v}\n", rf.me, args.CandidateId, args.LastLogTerm,
-      //                    lastLogTerm)
+      // lastLogTerm)
     } else {
       //            DPrintf("[	    func-RequestVote-rf(%v)		] : refuse voted rf[%v] ,because
       //            candidate_log_index{%v} < log_index{%v}\n", rf.me, args.CandidateId, args.LastLogIndex,
-      //            rf.getLastLogIndex())
+      // rf.getLastLogIndex())
     }
     reply->set_term(m_currentTerm);
     reply->set_votestate(Voted);
     reply->set_votegranted(false);
 
-    return;
+    return 0;  // 票没投出去，任期更新不等落盘也可以应答
   }
   // todo ： 啥时候会出现rf.votedFor == args.CandidateId ，就算candidate选举超时再选举，其term也是不一样的呀
   //     当因为网络质量不好导致的请求丢失重发就有可能！！！！
   if (m_votedFor != -1 && m_votedFor != args->candidateid()) {
     //        DPrintf("[	    func-RequestVote-rf(%v)		] : refuse voted rf[%v] ,because has voted\n",
-    //        rf.me, args.CandidateId)
+    //        rf.me, rf.CandidateId)
     reply->set_term(m_currentTerm);
     reply->set_votestate(Voted);
     reply->set_votegranted(false);
 
-    return;
+    return 0;
   } else {
     m_votedFor = args->candidateid();
     m_lastResetElectionTime = now();  //认为必须要在投出票的时候才重置定时器，
@@ -826,7 +862,10 @@ void Raft::RequestVote(const raftRpcProctoc::RequestVoteArgs* args, raftRpcProct
     reply->set_votestate(Normal);
     reply->set_votegranted(true);
 
-    return;
+    // 这张票必须落盘之后才能应答（见 Raft::RequestVote）：没落盘就重启，本节点不记得投过他，
+    // 同一任期里再投给别人，一个任期就可能出现两个 leader。
+    // 重复的投票请求（votedFor 本来就是他）也照记一条，然后等这一条：上一次的记录可能还没落盘就超时了
+    return persistTermVote();
   }
 }
 
@@ -891,7 +930,7 @@ int Raft::getLogTermFromLogIndex(int logIndex) {
   }
 }
 
-int Raft::GetRaftStateSize() { return m_persister->RaftStateSize(); }
+int64_t Raft::GetRaftStateSize() { return m_persister->RaftStateBytes(); }
 
 // 找到index对应的真实下标位置！！！
 // 限制，输入的logIndex必须保存在当前的logs里面（不包含snapshot）
@@ -907,10 +946,18 @@ int Raft::getSlicesIndexFromLogIndex(int logIndex) {
 }
 
 bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVoteArgs> args,
-                           std::shared_ptr<raftRpcProctoc::RequestVoteReply> reply, std::shared_ptr<int> votedNum) {
+                           std::shared_ptr<raftRpcProctoc::RequestVoteReply> reply, std::shared_ptr<int> votedNum,
+                           uint64_t voteSeq) {
   //这个ok是网络是否正常通信的ok，而不是requestVote rpc是否投票的rpc
   // ok := rf.peers[server].Call("Raft.RequestVote", args, reply)
   // todo
+  // 正式选举：自己投给自己的那张票（记录 voteSeq）落盘之后才能出去拉票。等不到（磁盘卡住）这一轮就放弃，
+  // 反正拿不到多数派，下一个选举超时重来
+  if (voteSeq != 0 && !m_persister->WaitDurable(voteSeq, PersistWaitMs)) {
+    DPrintf("[func-sendRequestVote rf{%d}] 自己那一票（WAL 记录 %llu）没有在 %d ms 内落盘，本轮选举不发起", m_me,
+            static_cast<unsigned long long>(voteSeq), PersistWaitMs);
+    return false;
+  }
   auto start = now();
   DPrintf("[func-sendRequestVote rf{%d}] 向server{%d} 發送 RequestVote 開始，term{%d} lastLogIndex{%d}", m_me, server,
           m_currentTerm, getLastLogIndex());
@@ -934,7 +981,7 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
     m_status = Follower;  //三变：身份，term，和投票
     m_currentTerm = reply->term();
     m_votedFor = -1;
-    persist();
+    persistTermVote();
     return true;
   } else if (reply->term() < m_currentTerm) {
     return true;
@@ -972,6 +1019,9 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
             getLastLogIndex());
 
     int lastLogIndex = getLastLogIndex();
+    // 当选时本地的日志全部是落盘的：别的节点是在自己那张票落盘之后才投的票（见 sendRequestVote 开头），
+    // 那条记录排在本地全部日志记录之后。leader 统计提交点时自己的一票以 m_durableLogIndex 为准
+    m_durableLogIndex = lastLogIndex;
     for (int i = 0; i < m_nextIndex.size(); i++) {
       m_nextIndex[i] = lastLogIndex + 1;  //有效下标从1开始，因此要+1
       m_matchIndex[i] = 0;                //每换一个领导都是从0开始，见fig2
@@ -991,13 +1041,11 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
       noOpEntry.set_command(noOp.asString());
       noOpEntry.set_logterm(m_currentTerm);
       noOpEntry.set_logindex(getNewCommandIndex());
+      persistLogAppend(noOpEntry.logindex(), false, {noOpEntry});
       m_logs.emplace_back(noOpEntry);
-      persist();
     }
     std::thread t(&Raft::doHeartBeat, this);  //马上向其他节点宣告自己就是leader
     t.detach();
-
-    persist();
   }
   return true;
 }
@@ -1030,7 +1078,7 @@ bool Raft::sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProct
     m_status = Follower;  //三变
     m_currentTerm = reply->term();
     m_votedFor = -1;
-    persist();
+    persistTermVote();
     return ok;
   } else if (reply->term() < m_currentTerm) {
     DPrintf("[func -sendAppendEntries  rf{%d}]  节点：{%d}的term{%d}<rf{%d}的term{%d}\n", m_me, server, reply->term(),
@@ -1090,7 +1138,16 @@ bool Raft::sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProct
 void Raft::AppendEntries(google::protobuf::RpcController* controller,
                          const ::raftRpcProctoc::AppendEntriesArgs* request,
                          ::raftRpcProctoc::AppendEntriesReply* response, ::google::protobuf::Closure* done) {
-  AppendEntries1(request, response);
+  const uint64_t waitSeq = AppendEntries1(request, response);
+  // 改了日志的请求要等记录落盘才能回 success：leader 把 success 当成"这一票在它那儿已经落盘"来算提交点。
+  // AppendEntries1 在需要等的时候已经把 handler 转到了业务线程池，这里阻塞等的不是网络线程
+  if (waitSeq != 0 && !m_persister->WaitDurable(waitSeq, PersistWaitMs)) {
+    DPrintf("[func-Raft::AppendEntries-rf{%d}] WAL 记录 %llu 没有在 %d ms 内落盘，本次应答按失败处理", m_me,
+            static_cast<unsigned long long>(waitSeq), PersistWaitMs);
+    // 不能回 success。回成"连接异常"：leader 忽略这一条，下个心跳重发
+    response->set_appstate(Disconnected);
+    response->set_success(false);
+  }
   done->Run();
 }
 
@@ -1104,7 +1161,14 @@ void Raft::InstallSnapshot(google::protobuf::RpcController* controller,
 
 void Raft::RequestVote(google::protobuf::RpcController* controller, const ::raftRpcProctoc::RequestVoteArgs* request,
                        ::raftRpcProctoc::RequestVoteReply* response, ::google::protobuf::Closure* done) {
-  RequestVote(request, response);
+  const uint64_t waitSeq = RequestVote1(request, response);
+  // 票必须落盘之后才能给：没落盘就重启，本节点不记得投过他，同一任期里可能再投给别人
+  if (waitSeq != 0 && !m_persister->WaitDurable(waitSeq, PersistWaitMs)) {
+    DPrintf("[func-Raft::RequestVote-rf{%d}] 投票记录 %llu 没有在 %d ms 内落盘，这张票不给", m_me,
+            static_cast<unsigned long long>(waitSeq), PersistWaitMs);
+    response->set_votegranted(false);
+    response->set_votestate(Voted);
+  }
   done->Run();
 }
 
@@ -1218,7 +1282,7 @@ bool Raft::GetReadIndex(int* readIndex) {
           m_status = Follower;
           m_currentTerm = reply->term();
           m_votedFor = -1;
-          persist();
+          persistTermVote();
           return;
         }
         // 这一轮确认本身就是一次心跳：给租约记一笔，之后的读就能走租约快路径，不用再发确认轮
@@ -1273,6 +1337,9 @@ void Raft::Start(Op command, int* newLogIndex, int* newLogTerm, bool* isLeader) 
   newLogEntry.set_command(command.asString());
   newLogEntry.set_logterm(m_currentTerm);
   newLogEntry.set_logindex(getNewCommandIndex());
+  // 先把这条日志记进 WAL（只是入队，落盘由写线程做），再复制给 follower。
+  // leader 自己这一票要等它落盘才算数：写线程落盘之后回调 onWALDurable，提交点在那里推进
+  persistLogAppend(newLogEntry.logindex(), false, {newLogEntry});
   m_logs.emplace_back(newLogEntry);
 
   int lastLogIndex = getLastLogIndex();
@@ -1285,7 +1352,6 @@ void Raft::Start(Op command, int* newLogIndex, int* newLogTerm, bool* isLeader) 
 
   DPrintf("[func-Start-rf{%d}]  lastLogIndex:%d\n", m_me, lastLogIndex);
   // rf.timer.Reset(10) //接收到命令后马上给follower发送,改成这样不知为何会出现问题，待修正 todo
-  persist();
   *newLogIndex = newLogEntry.logindex();
   *newLogTerm = newLogEntry.logterm();
   *isLeader = true;
@@ -1340,8 +1406,17 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
   m_lastResetElectionTime = now();
   m_lastResetHearBeatTime = now();
 
-  // initialize from state persisted before a crash
-  readPersist(m_persister->ReadRaftState());
+  // initialize from state persisted before a crash：
+  // checkpoint + WAL 在 Persister 构造的时候已经读完、回放好了
+  const raftPersistProctoc::RaftState& restored = m_persister->RestoredRaftState();
+  m_currentTerm = restored.current_term();
+  m_votedFor = restored.voted_for();
+  m_lastSnapshotIncludeIndex = restored.last_snapshot_include_index();
+  m_lastSnapshotIncludeTerm = restored.last_snapshot_include_term();
+  m_logs.clear();
+  for (const raftRpcProctoc::LogEntry& entry : restored.logs()) {
+    m_logs.push_back(entry);
+  }
   if (m_lastSnapshotIncludeIndex > 0) {
     m_lastApplied = m_lastSnapshotIncludeIndex;
     // 快照边界内的数据视为已提交：Snapshot() 只在 index <= commitIndex 时执行，
@@ -1349,13 +1424,17 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
     // 不恢复的话 leaderUpdateCommitIndex 的循环下界会落到边界之下，越界断言崩溃
     m_commitIndex = m_lastSnapshotIncludeIndex;
   }
-  // 恢复出的状态与磁盘一致，同步持久化签名，避免重启后第一次心跳就重写一遍相同的文件
-  m_lastPersistedSig = computePersistSig();
+  // 恢复出来的日志都是落盘了的
+  m_durableLogIndex = getLastLogIndex();
 
   DPrintf("[Init&ReInit] Sever %d, term %d, lastSnapshotIncludeIndex {%d} , lastSnapshotIncludeTerm {%d}", m_me,
           m_currentTerm, m_lastSnapshotIncludeIndex, m_lastSnapshotIncludeTerm);
 
   m_mtx.unlock();
+
+  // 落盘回调必须赶在任何记录入队之前注册好：m_initialized 放开之前不会有记录入队（RPC handler 都提前返回，
+  // 定时器也还没启动），所以放在它前面
+  m_persister->SetOnDurable([this]() { onWALDurable(); });
 
   // 持久化状态已恢复、各成员均有定义，此后到达的 RPC 可以按正常流程处理
   m_initialized.store(true, std::memory_order_release);
@@ -1380,44 +1459,6 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::sh
   //
   // std::thread t3(&Raft::applierTicker, this);
   // t3.detach();
-}
-
-std::string Raft::persistData() {
-  BoostPersistRaftNode boostPersistRaftNode;
-  boostPersistRaftNode.m_currentTerm = m_currentTerm;
-  boostPersistRaftNode.m_votedFor = m_votedFor;
-  boostPersistRaftNode.m_lastSnapshotIncludeIndex = m_lastSnapshotIncludeIndex;
-  boostPersistRaftNode.m_lastSnapshotIncludeTerm = m_lastSnapshotIncludeTerm;
-  for (auto& item : m_logs) {
-    boostPersistRaftNode.m_logs.push_back(item.SerializeAsString());
-  }
-
-  std::stringstream ss;
-  boost::archive::text_oarchive oa(ss);
-  oa << boostPersistRaftNode;
-  return ss.str();
-}
-
-void Raft::readPersist(std::string data) {
-  if (data.empty()) {
-    return;
-  }
-  std::stringstream iss(data);
-  boost::archive::text_iarchive ia(iss);
-  // read class state from archive
-  BoostPersistRaftNode boostPersistRaftNode;
-  ia >> boostPersistRaftNode;
-
-  m_currentTerm = boostPersistRaftNode.m_currentTerm;
-  m_votedFor = boostPersistRaftNode.m_votedFor;
-  m_lastSnapshotIncludeIndex = boostPersistRaftNode.m_lastSnapshotIncludeIndex;
-  m_lastSnapshotIncludeTerm = boostPersistRaftNode.m_lastSnapshotIncludeTerm;
-  m_logs.clear();
-  for (auto& item : boostPersistRaftNode.m_logs) {
-    raftRpcProctoc::LogEntry logEntry;
-    logEntry.ParseFromString(item);
-    m_logs.emplace_back(logEntry);
-  }
 }
 
 void Raft::Snapshot(int index, std::string snapshot) {
@@ -1448,7 +1489,8 @@ void Raft::Snapshot(int index, std::string snapshot) {
   m_lastApplied = std::max(m_lastApplied, index);
 
   // rf.lastApplied = index //lastApplied 和 commit应不应该改变呢？？？ 为什么  不应该改变吧
-  persistSnapshot(snapshot);
+  // 新的 checkpoint（快照边界 + 截断后的日志 + 状态机快照）交给写线程异步落盘
+  persistCheckpoint(std::move(snapshot));
 
   DPrintf("[SnapShot]Server %d snapshot snapshot index {%d}, term {%d}, loglen {%d}", m_me, index,
           m_lastSnapshotIncludeTerm, m_logs.size());

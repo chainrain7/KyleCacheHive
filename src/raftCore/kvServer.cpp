@@ -317,26 +317,9 @@ void KvServer::ReadRaftApplyCommandLoop() {
 //  关于快照raft层与persist的交互：保存kvserver传来的snapshot；生成leaderInstallSnapshot RPC的时候也需要读取snapshot；
 //  因此snapshot的具体格式是由kvserver层来定的，raft只负责传递这个东西
 //  snapShot里面包含kvserver需要维护的persist_lastRequestId 以及kvDB真正保存的数据persist_kvdb
-void KvServer::ReadSnapShotToInstall(std::string snapshot) {
-  if (snapshot.empty()) {
-    // bootstrap without any state?
-    return;
-  }
-  parseFromString(snapshot);
-
-  //    r := bytes.NewBuffer(snapshot)
-  //    d := labgob.NewDecoder(r)
-  //
-  //    var persist_kvdb map[string]string  //理应快照
-  //    var persist_lastRequestId map[int64]int //快照这个为了维护线性一致性
-  //
-  //    if d.Decode(&persist_kvdb) != nil || d.Decode(&persist_lastRequestId) != nil {
-  //                DPrintf("KVSERVER %d read persister got a problem!!!!!!!!!!",kv.me)
-  //        } else {
-  //        kv.kvDB = persist_kvdb
-  //        kv.lastRequestId = persist_lastRequestId
-  //    }
-}
+// 快照是"做快照那一刻状态机的全部内容"，用它整体替换当前状态机（见 parseFromString）。
+// 空快照也是合法状态（没有任何数据），同样要替换：不能因为是空的就跳过，否则原有数据会留着。调用方持有 m_mtx
+void KvServer::ReadSnapShotToInstall(const std::string &snapshot) { parseFromString(snapshot); }
 
 bool KvServer::SendMessageToWaitChan(const Op &op, int raftIndex) {
   std::lock_guard<std::mutex> lg(m_mtx);
@@ -402,8 +385,6 @@ void KvServer::Get(google::protobuf::RpcController *controller, const ::raftKVRp
 
 KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port, int nodeNum)
     : m_skipList(kSkipListMaxLevel, 0.25) {
-  std::shared_ptr<Persister> persister = std::make_shared<Persister>(me);
-
   m_me = me;
   m_maxRaftState = maxraftstate;
 
@@ -445,6 +426,9 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
     // 延迟连接：第一次调用时才建连。此刻对端已经在监听；即使没就绪也只是那一次 RPC 失败，raft 会重试
     servers.push_back(std::make_shared<RaftRpcUtil>(ipPortVt[i].first, ipPortVt[i].second));
   }
+  // 持久化文件有问题（读不出来、checkpoint 丢了）时节点在这里终止进程（Persister::Fatal）。
+  // 放在登记地址之后：别的节点要等全部节点的地址登记齐才开始，先登记再检查，坏节点退出后其余节点照常启动
+  std::shared_ptr<Persister> persister = std::make_shared<Persister>(me);
   // 监听建立到 init() 完成之间到达的 raft RPC 由 Raft 的 handler 以"未就绪"应答，不依赖各节点启动顺序
   m_raftNode->init(servers, m_me, persister, applyChan);
   // kv的server直接与raft通信，但kv不直接与raft通信，所以需要把ApplyMsg的chan传递下去用于通信，两者的persist也是共用的
@@ -459,9 +443,11 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
   // 否则 ReadIndex 读请求会等待 applied 从 0 追到快照位点之后才能返回
   m_lastSnapShotRaftLogIndex = m_raftNode->GetLastSnapshotIncludeIndex();
   m_lastAppliedIndex = m_lastSnapShotRaftLogIndex;
-  auto snapshot = persister->ReadSnapshot();
-  if (!snapshot.empty()) {
-    ReadSnapShotToInstall(snapshot);
+  // checkpoint 里的状态机快照（没有 checkpoint 时是一份空快照）
+  ReadSnapShotToInstall(*persister->ReadSnapshot());
+  if (m_lastSnapShotRaftLogIndex > 0) {
+    std::cout << "raftServer node:" << m_me << " 从快照恢复状态机：快照点 " << m_lastSnapShotRaftLogIndex << "，"
+              << m_skipList.size() << " 个 key" << std::endl;
   }
   std::thread t2(&KvServer::ReadRaftApplyCommandLoop, this);  //马上向其他节点宣告自己就是leader
   t2.join();  //由於ReadRaftApplyCommandLoop一直不會結束，达到一直卡在这的目的

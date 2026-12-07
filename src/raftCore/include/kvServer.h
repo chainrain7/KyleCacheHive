@@ -4,21 +4,14 @@
 #ifndef SKIP_LIST_ON_RAFT_KVSERVER_H
 #define SKIP_LIST_ON_RAFT_KVSERVER_H
 
-#include <boost/any.hpp>
-#include <boost/archive/binary_iarchive.hpp>
-#include <boost/archive/binary_oarchive.hpp>
-#include <boost/archive/text_iarchive.hpp>
-#include <boost/archive/text_oarchive.hpp>
-#include <boost/foreach.hpp>
-#include <boost/serialization/export.hpp>
-#include <boost/serialization/serialization.hpp>
-#include <boost/serialization/unordered_map.hpp>
-#include <boost/serialization/vector.hpp>
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 #include "kvServerRPC.pb.h"
+#include "persist.pb.h"
 #include "raft.h"
 #include "skipList.h"
 
@@ -31,7 +24,6 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   int m_maxRaftState;                               // snapshot if log grows this big
 
   // Your definitions here.
-  std::string m_serializedKVData;  // todo ： 序列化后的kv数据，理论上可以不用，但是目前没有找到特别好的替代方法
   // 跳表层数上限 16，与层数概率 p=0.25 配套（原来上限只有 6：元素超过 4^6≈4096 个之后最上层退化成长链表）
   static constexpr int kSkipListMaxLevel = 16;
   SkipList<std::string, std::string> m_skipList;
@@ -85,7 +77,7 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   ////一直等待raft传来的applyCh
   void ReadRaftApplyCommandLoop();
 
-  void ReadSnapShotToInstall(std::string snapshot);
+  void ReadSnapShotToInstall(const std::string &snapshot);
 
   bool SendMessageToWaitChan(const Op &op, int raftIndex);
 
@@ -104,40 +96,41 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   void Get(google::protobuf::RpcController *controller, const ::raftKVRpcProctoc::GetArgs *request,
            ::raftKVRpcProctoc::GetReply *response, ::google::protobuf::Closure *done) override;
 
-  /////////////////serialiazation start ///////////////////////////////
-  // notice ： func serialize
+  /////////////////状态机快照（protobuf：raftPersistProctoc::KvSnapshot，定义见 persist.proto）///////////////
  private:
-  friend class boost::serialization::access;
-
-  // When the class Archive corresponds to an output archive, the
-  // & operator is defined similar to <<.  Likewise, when the class Archive
-  // is a type of input archive the & operator is defined similar to >>.
-  template <class Archive>
-  void serialize(Archive &ar, const unsigned int version)  //这里面写需要序列话和反序列化的字段
-  {
-    ar &m_serializedKVData;
-
-    ar &m_lastRequestId;
-  }
-
+  // 快照字节 = 全部 kv（按 key 升序）+ 各客户端最后处理到的 request_id（去重表）。
+  // 调用方持有 m_mtx（去重表由它保护）
   std::string getSnapshotData() {
-    m_serializedKVData = m_skipList.dump_file();
-    std::stringstream ss;
-    boost::archive::text_oarchive oa(ss);
-    oa << *this;
-    m_serializedKVData.clear();
-    return ss.str();
+    raftPersistProctoc::KvSnapshot snapshot;
+    m_skipList.for_each([&snapshot](const std::string &key, const std::string &value) {
+      auto *entry = snapshot.add_entries();
+      entry->set_key(key);
+      entry->set_value(value);
+    });
+    for (const auto &item : m_lastRequestId) {
+      (*snapshot.mutable_last_request_id())[item.first] = item.second;
+    }
+    return snapshot.SerializeAsString();
   }
 
+  // 用快照整体替换当前状态机。调用方持有 m_mtx
+  // 快照是"做完这份快照时状态机的全部内容"，所以必须整体替换。原来是往现有跳表里逐条补插、已存在的 key
+  // 不覆盖：落后很多、拿到 InstallSnapshot 的节点，本地那些旧值会原样留下来（它之后追平日志也不会再改这些 key），
+  // 等它当上 leader，读出来的就是旧值
   void parseFromString(const std::string &str) {
-    std::stringstream ss(str);
-    boost::archive::text_iarchive ia(ss);
-    ia >> *this;
-    m_skipList.load_file(m_serializedKVData);
-    m_serializedKVData.clear();
+    raftPersistProctoc::KvSnapshot snapshot;
+    myAssert(snapshot.ParseFromString(str), "[func-KvServer::parseFromString] 状态机快照解析失败");
+    std::vector<std::pair<std::string, std::string>> kv;
+    kv.reserve(snapshot.entries_size());
+    for (const auto &entry : snapshot.entries()) {
+      kv.emplace_back(entry.key(), entry.value());
+    }
+    m_skipList.reload_sorted(kv);  // 快照里的 kv 按 key 升序保存
+    m_lastRequestId.clear();
+    for (const auto &item : snapshot.last_request_id()) {
+      m_lastRequestId[item.first] = item.second;
+    }
   }
-
-  /////////////////serialiazation end ///////////////////////////////
 };
 
 #endif  // SKIP_LIST_ON_RAFT_KVSERVER_H

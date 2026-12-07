@@ -17,6 +17,10 @@
 #   t9 内存泄漏检查（15s 纯读压测前后三个节点的 RSS）
 #   t10 分区安全（RPC 故障注入：隔离旧 leader -> 新 leader 提交新值 -> 旧 leader 上的读写必须失败 -> 愈合 ->
 #       杀掉新 leader -> 旧 leader 当选后必须读到新值）
+#   t11 快照安装整体替换状态机（隔离一个 follower -> 改写 5 个 key 并写到触发快照 -> 愈合让它靠安装快照追上 ->
+#       让它当 leader -> 读到的必须是新值，不能是隔离前的旧值）
+#   t12 持久化恢复（刚应答的写入 kill -9 后不丢 / WAL 尾部写坏的三种情况都应截掉尾巴正常启动 / checkpoint 丢了拒绝启动 /
+#       KVRAFT_FSYNC=interval、never 下运行、kill -9 后重启数据都在）
 set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -25,11 +29,16 @@ WORK=${WORK:-$HOME/kvcachehive-regress}
 mkdir -p "$WORK" && cd "$WORK" || exit 1
 OUT_LOG=$WORK/regress-output-$(date +%Y%m%d-%H%M%S).log
 exec > >(tee "$OUT_LOG") 2>&1
-STOP_ALL() { pkill -9 -x raftCoreRun 2>/dev/null; pkill -9 -x benchMain 2>/dev/null; pkill -9 -x kvRecoverTest 2>/dev/null; pkill -9 -x kvBigValueTest 2>/dev/null; pkill -9 -x kvPartitionTest 2>/dev/null; }
-FRESH() { STOP_ALL; sleep 1; rm -f persist*.txt test.conf; }
+STOP_ALL() { pkill -9 -x raftCoreRun 2>/dev/null; pkill -9 -x benchMain 2>/dev/null; pkill -9 -x kvRecoverTest 2>/dev/null; pkill -9 -x kvBigValueTest 2>/dev/null; pkill -9 -x kvPartitionTest 2>/dev/null; pkill -9 -x kvCli 2>/dev/null; }
+# 持久化文件：checkpoint（persist*.txt）和 WAL 段（persist*.wal.*），见 src/raftCore/include/Persister.h
+FRESH() { STOP_ALL; sleep 1; rm -f persist*.txt persist*.txt.tmp persist*.wal.* test.conf; }
 START() { setsid ./raftCoreRun -n 3 -f test.conf > "$1" 2>&1 < /dev/null & }
 STATE() { for n in 0 1 2; do python3 "$SCRIPT_DIR/readstate.py" persist$n.txt; done; }
 SAME() { python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --same; }
+# 节点号 -> RPC 监听端口（节点信息文件 test.conf 里的 node{n}port= 一行）
+PORT_OF() { sed -n "s/^node$1port=//p" test.conf | tr -d '\r\n'; }
+# 整体替换故障规则文件：节点上的故障表会不时读它，不能让它读到写了一半的内容（参数：一行一条规则）
+WRITE_FAULT() { printf '%s\n' "$@" > $WORK/fault.conf.tmp; mv -f "$WORK/fault.conf.tmp" "$WORK/fault.conf"; }
 # LIVE（空格分隔的节点号）非空时只看这些节点的文件：有节点宕机时它的文件停在最旧的状态，不能参与 leader 判定
 LIVE=""
 LEADER_ID() {
@@ -47,10 +56,18 @@ WAIT_READY() {
   LIVE="$*"
   for i in $(seq 1 60); do
     LEADER=$(LEADER_ID)
-    case "$LEADER" in 0|1|2) sleep 1; echo "集群就绪，leader=node$LEADER"; return 0;; esac
+    case "$LEADER" in 0|1|2)
+      # 指定了存活节点时，leader 必须在其中。刚被杀掉的 leader 的文件还停在"大家都投给它"的旧状态上，
+      # 光看文件会把它认成 leader
+      if [ -z "$LIVE" ] || case " $LIVE " in *" $LEADER "*) true;; *) false;; esac; then
+        sleep 1
+        echo "集群就绪，leader=node$LEADER"
+        return 0
+      fi;;
+    esac
     sleep 0.5
   done
-  echo "!!! 30 秒内集群没有选出 leader（readstate.py --leader 返回 ${LEADER:-空}）"
+  echo "!!! 30 秒内集群没有选出 leader（readstate.py --leader 返回 ${LEADER:-unknown}）"
   LEADER=""
   return 1
 }
@@ -74,9 +91,9 @@ WRITE_UNTIL_SNAPSHOT() {
   return 1
 }
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" "$BIN/kvRecoverTest" "$BIN/callerMain" "$BIN/provider" "$BIN/consumer" . 2>/dev/null
-cp -f "$BIN/kvBigValueTest" "$BIN/kvPartitionTest" . 2>/dev/null
+cp -f "$BIN/kvBigValueTest" "$BIN/kvPartitionTest" "$BIN/kvCli" . 2>/dev/null
 
-ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9 t10"
+ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12"
 # 用例名先校验：拼错的用例名（如 t99）以前会被 case 静默跳过，结尾照样打印 PASS
 for t in "$@"; do
   case " $ALL_CASES " in
@@ -86,10 +103,13 @@ for t in "$@"; do
 done
 if [ $# -eq 0 ]; then set -- $ALL_CASES; echo "未指定用例，默认跑全部：$*"; fi
 
+# 存活的 raftCoreRun 进程数。节点进程自己退出（断言失败、持久化出错）之后父进程不会回收它，
+# 它会以僵尸进程的形式留着，pgrep 照样数得到——所以这里排除状态是 Z 的，否则"节点崩了"也会被数成存活
+LIVE_PROCS() { ps -eo stat=,comm= | awk '$2 == "raftCoreRun" && $1 !~ /^Z/ {n++} END {print n + 0}'; }
 # 节点存活检查：3 个节点 + 1 个父进程 = 4 个 raftCoreRun 进程，少了说明有节点崩溃
 EXPECT_ALIVE() {
   local alive
-  alive=$(pgrep -x raftCoreRun | wc -l)
+  alive=$(LIVE_PROCS)
   if [ "$alive" -ne 4 ]; then echo "!!! 存活的 raftCoreRun 进程只有 $alive 个（应为 4：3 个节点 + 父进程）"; fi
 }
 
@@ -126,7 +146,7 @@ t1|t2|t3)
   sleep 1
   STATE
   SAME
-  echo "parse_error=$(grep -c 'parse error' $WORK/fix_${t}b.log) assert_or_exit=$(grep -c '^Error' $WORK/fix_${t}b.log) alive=$(pgrep -x raftCoreRun | wc -l)"
+  echo "parse_error=$(grep -c 'parse error' $WORK/fix_${t}b.log) assert_or_exit=$(grep -c '^Error' $WORK/fix_${t}b.log) alive=$(LIVE_PROCS)"
   EXPECT_ALIVE
   timeout 20 ./kvRecoverTest get -f test.conf | tail -1
   STOP_ALL
@@ -152,7 +172,7 @@ t4)
   echo "--- 最终三个节点："
   STATE
   SAME
-  echo "parse_error=$(grep -c 'parse error' $WORK/fix_t4.log) assert_or_exit=$(grep -c '^Error' $WORK/fix_t4.log) alive=$(pgrep -x raftCoreRun | wc -l)"
+  echo "parse_error=$(grep -c 'parse error' $WORK/fix_t4.log) assert_or_exit=$(grep -c '^Error' $WORK/fix_t4.log) alive=$(LIVE_PROCS)"
   EXPECT_ALIVE
   timeout 20 ./kvRecoverTest get -f test.conf | tail -1
   STOP_ALL
@@ -207,7 +227,7 @@ t7)
   echo "exit=$BIG_EXIT"
   if [ "$BIG_EXIT" -ne 0 ]; then echo "!!! kvBigValueTest 退出码 $BIG_EXIT（应为 0）"; fi
   grep BIGVALUE $WORK/fix_t7_client.log
-  echo "rpc_fail_lines=$(grep -c 'rpc failed\|connect fail' $WORK/fix_t7_client.log) alive=$(pgrep -x raftCoreRun | wc -l)"
+  echo "rpc_fail_lines=$(grep -c 'rpc failed\|connect fail' $WORK/fix_t7_client.log) alive=$(LIVE_PROCS)"
   EXPECT_ALIVE
   STOP_ALL
   ;;
@@ -235,10 +255,9 @@ t9)
   R0=$(RSS_ALL)
   line=$(./benchMain -t 4 -d 15 -g 100 -k 100 -f test.conf | grep RESULT)
   echo "${line:-!!! 纯读压测没有输出 RESULT}"
-  # Raft::GetReadIndex（src/raftCore/raft.cpp，确认线程创建在 1068 行附近）每次读都给每个 follower
-  # 起一个 detached 确认线程，纯读压测刚结束时这批线程还没排空，瞬时 RSS 虚高且随机
-  # （2026-11-30 实测 4 次增量 +123152~+487680 KB）。
-  # 单次 RPC 超时 1 秒（config.h 的 RpcRecvTimeoutMs），等 10 秒足够排空，采样测的才是稳态内存。
+  # 采样前等 10 秒让状态稳定，并留出余量看有没有线程/内存随时间继续增长。
+  #（读请求现在走 leader 租约，不再为每次读起确认线程；2026-11-30 那会儿增量虚高到 +123152~+487680 KB，
+  #  就是确认线程没排空就采样造成的）单次 RPC 超时 1 秒（config.h 的 RpcRecvTimeoutMs）
   sleep 10
   R1=$(RSS_ALL)
   echo "rss_before_kb: $R0"
@@ -285,6 +304,142 @@ t10)
   echo "check_exit=${PIPESTATUS[0]}"
   : > $WORK/fault.conf
   STOP_ALL
+  ;;
+t11)
+  echo "########## t11: 快照安装整体替换状态机（隔离一个 follower -> 改写 5 个 key 并写到触发快照 -> 愈合让它靠安装快照追上 -> 让它当 leader -> 读到的必须是新值）"
+  FRESH
+  : > $WORK/fault.conf
+  KVRAFT_FAULT_FILE=$WORK/fault.conf START $WORK/fix_t11.log
+  WAIT_READY || { : > $WORK/fault.conf; STOP_ALL; continue; }
+  L=$LEADER
+  F=""; X=""
+  for n in 0 1 2; do
+    [ "$n" != "$L" ] && { if [ -z "$F" ]; then F=$n; else X=$n; fi; }
+  done
+  # 1. 写入 5 个 key 的旧值，三个节点都应用掉
+  for i in 1 2 3 4 5; do timeout 20 ./kvCli -f test.conf put snapkey$i old$i > /dev/null || echo "!!! 写入 snapkey$i 失败"; done
+  sleep 0.5   # 提交点靠心跳带去 follower，等它们应用
+  # 2. 隔离 node F：leader 和另一个节点发给它的请求全部丢弃，它自己发不出任何请求。
+  #    测试客户端没有监听端口（caller_port=0），不受 in 规则影响
+  echo "--- 隔离 node$F（leader=node$L，另一个节点=node$X），期间改写 5 个 key，并持续写入直到 leader 触发快照："
+  WRITE_FAULT "# isolate follower $F" "$(PORT_OF "$F") in drop $(PORT_OF "$L") 100" "$(PORT_OF "$F") in drop $(PORT_OF "$X") 100" \
+    "$(PORT_OF "$F") out drop * 100"
+  sleep 0.3   # 等规则生效（节点最多 100ms 检查一次规则文件）
+  for i in 1 2 3 4 5; do timeout 20 ./kvCli -f test.conf put snapkey$i new$i > /dev/null || echo "!!! 写入 snapkey$i 失败"; done
+  if ! WRITE_UNTIL_SNAPSHOT 1000 60 12 "$L" "$X"; then : > $WORK/fault.conf; STOP_ALL; continue; fi
+  # 3. 确认 node F 确实落后到了快照点之前：这样愈合之后它只能靠安装快照追上（要测的正是这一步）
+  LSNAP=$(python3 "$SCRIPT_DIR/readstate.py" persist$L.txt | sed -n 's/.*snapIdx=\([0-9]*\).*/\1/p')
+  FLAST=$(python3 "$SCRIPT_DIR/readstate.py" persist$F.txt | sed -n 's/.*lastIdx=\([0-9]*\).*/\1/p')
+  echo "隔离结束时：leader 的快照点 snapIdx=$LSNAP，node$F 的最后日志下标 lastIdx=$FLAST"
+  if [ -z "$LSNAP" ] || [ -z "$FLAST" ] || [ "$FLAST" -ge "$LSNAP" ]; then
+    echo "!!! node$F 没有落后到快照点之前（隔离没生效？），这个用例测不到快照安装"
+    : > $WORK/fault.conf; STOP_ALL; continue
+  fi
+  # 4. 愈合。同时让 node X 发不出请求：之后杀掉 leader，只有 node F 能当选，读请求一定落在它的状态机上
+  echo "--- 愈合，等 node$F 追上："
+  WRITE_FAULT "# only the isolated follower may campaign" "$(PORT_OF "$X") out drop * 100"
+  SAME_LINE=""
+  for i in $(seq 1 60); do
+    SAME_LINE=$(python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --same)
+    case "$SAME_LINE" in SAME\(lastIdx\)=True*) break;; esac
+    sleep 0.5
+  done
+  echo "$SAME_LINE（愈合后约 $((i / 2)) 秒）"
+  if ! echo "$SAME_LINE" | grep -q 'SAME(lastIdx)=True'; then echo "!!! 愈合 30 秒后三个节点的最后日志下标仍不一致"; STATE; fi
+  FSNAP=$(python3 "$SCRIPT_DIR/readstate.py" persist$F.txt | sed -n 's/.*snapIdx=\([0-9]*\).*/\1/p')
+  echo "愈合后 node$F 的快照点 snapIdx=${FSNAP:-?}（大于 0 说明它是靠安装快照追上的）"
+  if [ -z "$FSNAP" ] || [ "$FSNAP" -le 0 ]; then
+    echo "!!! node$F 没有安装快照（snapIdx=${FSNAP:-?}），这个用例测不到快照安装"
+    : > $WORK/fault.conf; STOP_ALL; continue
+  fi
+  # 5. 杀掉 leader，node F 当选后读这 5 个 key
+  kill -9 "$(PID_OF "$L")"
+  WAIT_READY "$F $X" || { : > $WORK/fault.conf; STOP_ALL; continue; }
+  if [ "$LEADER" != "$F" ]; then
+    echo "!!! 杀掉 leader 后当选的是 node$LEADER，应为被隔离过的 node$F"
+  fi
+  ok=0
+  for i in 1 2 3 4 5; do
+    got=$(timeout 20 ./kvCli -f test.conf get snapkey$i)
+    if [ "$got" = "new$i" ]; then ok=$((ok + 1)); else echo "  snapkey$i 读到 '$got'，应为 'new$i'"; fi
+  done
+  if [ $ok -eq 5 ]; then verdict=PASS; else verdict=FAIL; fi
+  echo "[SNAP-INSTALL] $verdict ($ok/5 keys 返回新值)"
+  echo "assert_or_exit=$(grep -c '^Error' $WORK/fix_t11.log)"
+  : > $WORK/fault.conf
+  STOP_ALL
+  ;;
+t12)
+  echo "########## t12: 持久化恢复（刚应答的写入 kill -9 后不丢 / WAL 尾部写坏的三种情况都应截掉尾巴正常启动 / checkpoint 丢了拒绝启动 / KVRAFT_FSYNC=interval、never）"
+  FRESH
+  START $WORK/fix_t12a.log
+  WAIT_READY || { STOP_ALL; continue; }
+  # 三个节点都做出一次快照（之后日志写到下一段 WAL），再写一批，返回后马上 kill -9：这 10 个 key 都已经应答
+  WRITE_UNTIL_SNAPSHOT 1000 60 12 0 1 2 || { STOP_ALL; continue; }
+  timeout 20 ./kvRecoverTest put -f test.conf > /dev/null
+  STOP_ALL
+  sleep 1
+  # --- WAL 尾部损坏：每轮改坏 node1 当前 WAL 段的尾部再重启。节点应打印"尾部有读不出来的记录"，截掉尾巴，
+  #     靠 leader 把缺的补回来；三个节点最后日志下标一致，10 个 key 都读得回来
+  for round in a b c; do
+    WAL1=$(ls persist1.wal.* | head -n 1)
+    case $round in
+      a)
+        printf '\x00\x00\x00' >> "$WAL1"
+        DESC="帧头只写了 3 个字节"
+        ;;
+      b)
+        # 一条 crc 不对的完整记录，后面再跟 20 个多余字节：恢复应停在坏记录处，后面的也一并丢掉
+        python3 - "$WAL1" <<'EOF'
+import struct, sys
+body = b"\x08\x02\x10\x07"  # 一条内容无关紧要的记录
+with open(sys.argv[1], "ab") as f:
+    f.write(struct.pack(">II", len(body), 0x7A7A7A7A) + body + b"\x11" * 20)
+EOF
+        DESC="一条 crc 不对的完整记录 + 20 个多余字节"
+        ;;
+      c)
+        truncate -s -5 "$WAL1"
+        DESC="最后一条记录被截掉 5 个字节"
+        ;;
+    esac
+    START $WORK/fix_t12$round.log
+    WAIT_READY || { STOP_ALL; continue 2; }
+    SAME_LINE=$(python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt --same)
+    RECOVER_LINE=$(timeout 20 ./kvRecoverTest get -f test.conf | tail -1)
+    NOTICE=$(grep -c '尾部有读不出来的记录' $WORK/fix_t12$round.log)
+    echo "round $round（node1 的 $WAL1：$DESC）：$SAME_LINE"
+    echo "  截掉提示=$NOTICE（应为 1） $RECOVER_LINE assert_or_exit=$(grep -c '^Error' $WORK/fix_t12$round.log)"
+    if [ "$NOTICE" -ne 1 ]; then echo "!!! round $round：节点没有报告截掉 WAL 尾部"; fi
+    STOP_ALL
+    sleep 1
+  done
+  # --- checkpoint 丢了：拒绝启动（只回放第 0 段会丢掉后面的全部数据）。其余两个节点照常启动（2/3 仍是多数派）
+  echo "--- 删掉 node1 的 checkpoint 文件（WAL 段还在）再启动：node1 应拒绝启动并退出，node0、node2 照常服务"
+  rm -f persist1.txt
+  START $WORK/fix_t12d.log
+  WAIT_READY "0 2" || { STOP_ALL; continue; }
+  PROCS=$(LIVE_PROCS)
+  REFUSED=$(grep -c '没有 checkpoint 文件 persist1.txt' $WORK/fix_t12d.log)
+  RECOVER_LINE=$(timeout 20 ./kvRecoverTest get -f test.conf | tail -1)
+  echo "raftCoreRun_procs=$PROCS（应为 3：node0、node2 和父进程；node1 已退出） checkpoint_lost_refused=$REFUSED（应为 1） $RECOVER_LINE"
+  if [ "$PROCS" -ne 3 ] || [ "$REFUSED" -ne 1 ]; then echo "!!! checkpoint 丢失时的行为不对（见上一步的进程数和提示次数）"; fi
+  STOP_ALL
+  sleep 1
+  # --- 落盘策略（环境变量 KVRAFT_FSYNC）：interval / never 下运行的集群，kill -9 之后按默认策略重启，应答过的写入都在
+  for mode in interval=5 never; do
+    FRESH
+    KVRAFT_FSYNC=$mode START $WORK/fix_t12_mode_$mode.log
+    WAIT_READY || { STOP_ALL; continue; }
+    timeout 20 ./kvRecoverTest put -f test.conf > /dev/null
+    STOP_ALL
+    sleep 1
+    START $WORK/fix_t12_mode_${mode}_restart.log
+    WAIT_READY || { STOP_ALL; continue; }
+    echo "KVRAFT_FSYNC=$mode: $(timeout 20 ./kvRecoverTest get -f test.conf | tail -1) assert_or_exit=$(grep -c '^Error' $WORK/fix_t12_mode_$mode.log $WORK/fix_t12_mode_${mode}_restart.log | tr '\n' ' ')"
+    STOP_ALL
+    sleep 1
+  done
   ;;
 esac
 done

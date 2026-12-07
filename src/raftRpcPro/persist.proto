@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package raftPersistProctoc;  // 持久化相关的消息：Raft 状态、WAL 记录、KV 层的命令与状态机快照
+
+import "raftRPC.proto";  // LogEntry
+
+// Raft 节点的持久化状态，也就是 checkpoint 文件的内容：硬状态 + 快照边界 + 快照点之后的全部日志。
+// 原来是 boost text archive（文本，体积大、序列化慢），换成 protobuf
+message RaftState {
+  int32 current_term = 1;
+  int32 voted_for = 2;  // 这一任期没有投过票为 -1
+  int32 last_snapshot_include_index = 3;
+  int32 last_snapshot_include_term = 4;
+  repeated raftRpcProctoc.LogEntry logs = 5;  // 快照点之后的日志，下标连续
+  uint64 wal_segment = 6;                      // 这个 checkpoint 之后的 WAL 写在哪一段（每做一次 checkpoint 换一段）
+  uint64 last_wal_seq = 7;                     // 做这个 checkpoint 时已经分配出去的最大记录序号
+}
+
+// WAL 里的一条记录。线上格式：[4B 大端 body 长度][4B 大端 body 的 crc32][body = WalRecord]
+message WalRecord {
+  enum Type {
+    APPEND = 0;           // 从 first_index 起追加 entries，first_index 之前的日志不动
+    TRUNCATE_APPEND = 1;  // 删掉 first_index 及其之后的全部日志，再追加 entries（entries 可以是空的，即只截断）
+    TERM_VOTE = 2;        // (current_term, voted_for) 更新
+  }
+  Type type = 1;
+  uint64 seq = 2;  // 记录序号，单调递增；恢复时按它判断记录是否连续
+  int32 first_index = 3;
+  repeated raftRpcProctoc.LogEntry entries = 4;
+  int32 term = 5;
+  int32 voted_for = 6;
+}
+
+// KV 层写进 raft 日志的命令（LogEntry.command 的内容）
+message Op {
+  string operation = 1;  // "Put" / "Append"；空串是 leader 当选时追加的 no-op
+  string key = 2;
+  string value = 3;
+  string client_id = 4;
+  int32 request_id = 5;
+}
+
+// KV 层的状态机快照（Raft::Snapshot / InstallSnapshot 里 snapshot 字节的内容）
+message KvSnapshot {
+  message Entry {
+    string key = 1;
+    string value = 2;
+  }
+  repeated Entry entries = 1;              // 全部 kv，按 key 升序
+  map<string, int32> last_request_id = 2;  // client_id -> 已经处理过的最后一个 request_id（去重用）
+}
