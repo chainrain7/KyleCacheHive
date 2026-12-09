@@ -200,6 +200,8 @@ TEST_F(IsolatedNodeTest, EmptyHeartbeatDoesNotCommitWhatItDidNotConfirm) {
 }
 
 TEST_F(IsolatedNodeTest, ConflictingEntryTruncatesItAndEverythingAfterIt) {
+  kvmetrics::Counter* discarded = kvmetrics::GetCounter("raft_log_entries_discarded_total");
+  const uint64_t discardedBefore = discarded->Value();
   ASSERT_TRUE(Append(MakeAppend(1, 1, 0, 0, {Entry(1, 1), Entry(2, 1), Entry(3, 1)}, 0)).success());
   // 新 leader 的日志从下标 1 起就不一样：follower 的 1、2、3 都要删掉，不能只把 1 原地覆盖、留着 2 和 3
   //（留着的话最后日志下标和 leader 对不上，残留的旧任期条目还会让这个节点选不上 leader）
@@ -207,6 +209,7 @@ TEST_F(IsolatedNodeTest, ConflictingEntryTruncatesItAndEverythingAfterIt) {
   RaftStateView state = view();
   EXPECT_EQ(state.logTerms, (std::vector<int>{2}));
   EXPECT_EQ(state.lastLogIndex(), 1);
+  EXPECT_EQ(discarded->Value() - discardedBefore, 3u);  // 指标里记的是一共扔掉了几条（这个进程里只有本用例在动它）
 }
 
 TEST_F(IsolatedNodeTest, MatchingPrefixIsKeptAndOnlyTheSuffixIsReplaced) {
@@ -359,8 +362,11 @@ TEST_F(IsolatedNodeTest, InstallSnapshotDropsLogBeforeTheBoundary) {
   ApplyMsg applied;
   ASSERT_TRUE(Applied(2, &applied));
 
+  kvmetrics::Counter* installs = kvmetrics::GetCounter("raft_snapshot_installs_total");
+  const uint64_t installsBefore = installs->Value();
   const InstallSnapshotResponse reply = Install(MakeInstall(5, 1, /*lastIndex=*/3, /*lastTerm=*/5, "SNAPSHOT"));
   EXPECT_EQ(reply.term(), 5);
+  EXPECT_EQ(installs->Value() - installsBefore, 1u);  // 装到了一份快照：指标加一（下面的旧快照不算）
   const RaftStateView state = view();
   EXPECT_EQ(state.snapshotIndex, 3);
   EXPECT_EQ(state.snapshotTerm, 5);
@@ -374,6 +380,8 @@ TEST_F(IsolatedNodeTest, InstallSnapshotDropsLogBeforeTheBoundary) {
 }
 
 TEST_F(IsolatedNodeTest, OutdatedSnapshotIsIgnored) {
+  kvmetrics::Counter* installs = kvmetrics::GetCounter("raft_snapshot_installs_total");
+  const uint64_t installsBefore = installs->Value();
   ASSERT_TRUE(Append(MakeAppend(5, 1, 0, 0,
                                 {Entry(1, 5), Entry(2, 5), Entry(3, 5), Entry(4, 5), Entry(5, 5)}, /*leaderCommit=*/2))
                   .success());
@@ -381,6 +389,7 @@ TEST_F(IsolatedNodeTest, OutdatedSnapshotIsIgnored) {
   // 迟到的旧快照：边界不比现在的新，什么都不改
   const InstallSnapshotResponse stale = Install(MakeInstall(5, 1, 2, 5, "SNAP-2"));
   EXPECT_EQ(stale.term(), 5);
+  EXPECT_EQ(installs->Value() - installsBefore, 1u);  // 只有第一份算装上，旧的那份不计
   const RaftStateView state = view();
   EXPECT_EQ(state.snapshotIndex, 3);
   EXPECT_EQ(state.logTerms, (std::vector<int>{5, 5}));
@@ -644,6 +653,9 @@ TEST_F(ClusterTest, LeaderThatLosesQuorumStepsDownAndTheRestElectANewLeader) {
   ASSERT_TRUE(ElectLeader());
   const int oldLeader = leader_;
   const int oldTerm = term(oldLeader);
+  // 退位按原因计数。前面几个用例留下的集群在后台也会各自退位，所以只能断言"至少加了一"
+  kvmetrics::Counter* lostQuorum = kvmetrics::GetCounter("raft_step_down_total", {{"reason", "lost_quorum"}});
+  const uint64_t lostQuorumBefore = lostQuorum->Value();
   cluster_->SetConnected(oldLeader, false);
   const std::vector<int> rest = Others(oldLeader);
 
@@ -656,6 +668,14 @@ TEST_F(ClusterTest, LeaderThatLosesQuorumStepsDownAndTheRestElectANewLeader) {
   EXPECT_TRUE(rafttest::WaitFor([&]() { return !node(oldLeader).IsLeader(); }, 4000));
   int readIndex = -1;
   EXPECT_FALSE(node(oldLeader).LeaseReadIndex(&readIndex));
+  EXPECT_GE(lostQuorum->Value(), lostQuorumBefore + 1);
+
+  // 状态量表平时不维护，刷新的时候才从那个节点的 raft 状态里读出来
+  node(oldLeader).RefreshStateMetrics();
+  EXPECT_EQ(kvmetrics::GetGauge("raft_is_leader")->Value(), 0);
+  node(newLeader).RefreshStateMetrics();
+  EXPECT_EQ(kvmetrics::GetGauge("raft_is_leader")->Value(), 1);
+  EXPECT_EQ(kvmetrics::GetGauge("raft_term")->Value(), term(newLeader));
 }
 
 TEST_F(ClusterTest, PartitionedFollowerDoesNotInflateItsTerm) {
@@ -680,10 +700,15 @@ TEST_F(ClusterTest, LeaderServesLeaseReadsAndFollowersDoNot) {
   EXPECT_TRUE(rafttest::WaitFor([&]() { return node(leader_).LeaseReadIndex(&readIndex); }, 3000));
   EXPECT_EQ(readIndex, node(leader_).GetStateView().commitIndex);
   EXPECT_GE(readIndex, 1);  // 当选时的 no-op 已经提交
+  // 走通了的租约读计进指标；follower 上不成立，不记
+  kvmetrics::Counter* leaseReads = kvmetrics::GetCounter("raft_reads_total", {{"path", "lease"}});
+  EXPECT_GE(leaseReads->Value(), 1u);
+  const uint64_t afterLeader = leaseReads->Value();
   for (int i : Others(leader_)) {
     int followerIndex = -1;
     EXPECT_FALSE(node(i).LeaseReadIndex(&followerIndex)) << "节点 " << i;
   }
+  EXPECT_EQ(leaseReads->Value(), afterLeader);
 }
 
 TEST_F(ClusterTest, CommandsCommittedWhileAReplicaWasAwayAreCopiedWhenItReturns) {

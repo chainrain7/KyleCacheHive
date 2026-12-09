@@ -29,7 +29,7 @@ Fiber::Fiber() {
   CondPanic(getcontext(&ctx_) == 0, "getcontext error");
   ++fiber_count;
   id_ = cur_fiber_id++;
-  std::cout << "[fiber] create fiber , id = " << id_ << std::endl;
+  FIBER_DEBUG_LOG("[fiber] create fiber , id = " << id_);
   //",backtrace:\n"<< BacktraceToString(6, 3, "") << std::endl;
 }
 

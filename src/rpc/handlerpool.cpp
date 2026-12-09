@@ -1,9 +1,11 @@
 #include "handlerpool.h"
 
 #include <cstdlib>
-#include <iostream>
 #include <pthread.h>
 #include <string>
+
+#include "logger.h"
+#include "metrics.h"
 
 namespace {
 
@@ -23,6 +25,16 @@ int DefaultThreadCount() {
   return kDefaultThreads;
 }
 
+// 指标登记一次（第一次用到时），之后无锁更新
+kvmetrics::Gauge *QueuedGauge() {
+  static kvmetrics::Gauge *gauge = kvmetrics::GetGauge("rpc_worker_queued");
+  return gauge;
+}
+kvmetrics::Counter *ExceptionCounter() {
+  static kvmetrics::Counter *counter = kvmetrics::GetCounter("rpc_handler_exceptions_total");
+  return counter;
+}
+
 }  // namespace
 
 HandlerPool::HandlerPool(int threadCount) {
@@ -37,7 +49,7 @@ HandlerPool::HandlerPool(int threadCount) {
       WorkerLoop();
     });
   }
-  std::cout << "RpcProvider handler pool: " << threadCount << " threads" << std::endl;
+  KVLOG_INFO("rpc handler pool started: threads=%d", threadCount);
 }
 
 HandlerPool::~HandlerPool() {
@@ -58,6 +70,7 @@ void HandlerPool::Submit(Task task) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_tasks.push(std::move(task));
   }
+  QueuedGauge()->Add(1);
   m_cv.notify_one();
 }
 
@@ -78,13 +91,16 @@ void HandlerPool::WorkerLoop() {
       task = std::move(m_tasks.front());
       m_tasks.pop();
     }
+    QueuedGauge()->Add(-1);
     // handler 抛异常不能让工作线程退出（之后这个线程池就少一个线程，而且没有任何提示）
     try {
       task();
     } catch (const std::exception &e) {
-      std::cout << "rpc handler threw: " << e.what() << std::endl;
+      ExceptionCounter()->Inc();
+      KVLOG_ERROR("rpc handler threw an exception: %s", e.what());
     } catch (...) {
-      std::cout << "rpc handler threw an unknown exception" << std::endl;
+      ExceptionCounter()->Inc();
+      KVLOG_ERROR("rpc handler threw an unknown exception");
     }
   }
 }

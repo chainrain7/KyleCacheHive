@@ -16,6 +16,8 @@
 
 #include "persist.pb.h"
 #include "raftRPC.pb.h"
+#include "logger.h"
+#include "metrics.h"
 
 // Raft 状态的持久化层：checkpoint 文件 + 追加写的 WAL。
 //
@@ -68,6 +70,23 @@ class Persister {
   static void ParseFsyncPolicy(FsyncMode* mode, int* intervalMs);
   // 把一个请求放进队列并分配序号，唤醒写线程
   uint64_t Enqueue(WriteRequest&& request);
+
+  // ---- 指标（kvmetrics，见 metrics.h）：构造函数里登记一次，之后都是无锁的原子更新 ----
+  struct PersisterMetrics {
+    kvmetrics::Counter* records = nullptr;         // persist_wal_records_total
+    kvmetrics::Counter* batches = nullptr;          // persist_wal_batches_total（写线程刷出去的批数，一批一次 fsync）
+    kvmetrics::Counter* fsyncs = nullptr;           // persist_fsync_total
+    kvmetrics::Counter* checkpoints = nullptr;      // persist_checkpoints_total
+    kvmetrics::Counter* tailsTruncated = nullptr;   // persist_wal_tails_truncated_total（启动时发现并截掉的坏尾巴）
+    kvmetrics::Histogram* fsyncSeconds = nullptr;       // persist_fsync_seconds
+    kvmetrics::Histogram* checkpointSeconds = nullptr;  // persist_checkpoint_seconds
+    kvmetrics::Histogram* waitDurableSeconds = nullptr;  // persist_wait_durable_seconds（调用方等一批落盘花的时间）
+    kvmetrics::Histogram* batchRecords = nullptr;       // persist_batch_records（一批里的记录条数）
+    kvmetrics::Gauge* raftStateBytes = nullptr;     // persist_raft_state_bytes（同 RaftStateBytes）
+    kvmetrics::Gauge* durableSeq = nullptr;         // persist_durable_seq
+  };
+  PersisterMetrics m_metrics;
+  void registerMetrics();
 
   const std::string m_dir;   // 持久化文件所在目录，空表示进程的当前目录
   const std::string m_base;  // "persist{me}"，各文件名由它拼出来

@@ -13,7 +13,7 @@ Thread::Thread(std::function<void()> cb, const std::string &name = "UNKNOW") : c
 
   int rt = pthread_create(&thread_, nullptr, &Thread::run, this);
   if (rt) {
-    std::cout << "pthread_create error,name:" << name_ << std::endl;
+    std::cerr << "[fiber] pthread_create error,name:" << name_ << std::endl;
     throw std::logic_error("pthread_create");
   }
 }
@@ -43,7 +43,7 @@ void Thread::join() {
   if (thread_) {
     int rt = pthread_join(thread_, nullptr);
     if (rt) {
-      std::cout << "pthread_join error,name:" << name_ << std::endl;
+      std::cerr << "[fiber] pthread_join error,name:" << name_ << std::endl;
       throw std::logic_error("pthread_join");
     }
     thread_ = 0;

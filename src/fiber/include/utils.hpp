@@ -15,6 +15,15 @@
 #include <sstream>
 #include <vector>
 
+// 协程库的调试打印。它们都在热路径上（每触发一次定时器、每调度一个任务都会打印一行），默认不编进去：
+// 节点日志里原来每秒有一两百行 "tickle" / "add event success"。要看的时候在 cmake 里加 -DKVRAFT_FIBER_DEBUG=ON。
+// 出错情况下的打印不受它影响，始终输出到 stderr
+#ifdef KVRAFT_FIBER_DEBUG
+#define FIBER_DEBUG_LOG(msg) std::cout << msg << std::endl
+#else
+#define FIBER_DEBUG_LOG(msg) do { } while (false)
+#endif
+
 namespace monsoon {
 pid_t GetThreadId();
 u_int32_t GetFiberId();
@@ -56,7 +65,7 @@ static void Backtrace(std::vector<std::string> &bt, int size, int skip) {
   // 获取调用栈信息
   char **strings = backtrace_symbols(array, s);
   if (strings == NULL) {
-    std::cout << "backtrace_synbols error" << std::endl;
+    std::cerr << "backtrace_synbols error" << std::endl;
     return;
   }
   // 解析每一个调用栈的信息，并将解析后的函数名添加到bt中

@@ -43,6 +43,35 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   // 应用推进时唤醒等待状态机追平 readIndex 的读请求
   std::condition_variable m_applyCv;
 
+  // ---- 指标（kvmetrics，见 metrics.h）：构造函数里登记一次，之后都是无锁的原子更新 ----
+  // 客户端请求的种类，进指标 kv_requests_total 的 op 标签
+  enum RequestOp { kOpGet = 0, kOpPut = 1, kOpAppend = 2 };
+  // 客户端请求的结果，进指标 kv_requests_total 的 result 标签
+  enum RequestResult { kResultOk = 0, kResultErrNoKey = 1, kResultErrWrongLeader = 2 };
+  static constexpr int kRequestOpCount = 3;
+  static constexpr int kRequestResultCount = 3;
+  struct KvMetrics {
+    kvmetrics::Counter* requests[kRequestOpCount * kRequestResultCount]{};  // kv_requests_total{op,result}，下标见 requestIndex
+    // kv_applied_total{op}：真正执行进状态机的命令。读不进日志，所以没有 get
+    kvmetrics::Counter* appliedPuts = nullptr;    // {op="put"}
+    kvmetrics::Counter* appliedAppends = nullptr;  // {op="append"}
+    kvmetrics::Counter* appliedNoop = nullptr;     // {op="noop"}：leader 当选时追加的空命令
+    kvmetrics::Counter* duplicates = nullptr;        // kv_duplicate_commands_total：重复的写命令，没有执行
+    kvmetrics::Histogram* consensusSeconds = nullptr;  // kv_consensus_seconds（写请求：从写进日志到状态机应用完）
+    // 状态量表：输出指标快照的时候由 refreshStateMetrics 填上，热路径上不维护
+    kvmetrics::Gauge* appliedIndex = nullptr;  // kv_applied_index
+    kvmetrics::Gauge* keys = nullptr;          // kv_keys（状态机里的 key 数）
+    kvmetrics::Gauge* clients = nullptr;       // kv_clients（去重表里的客户端数）
+    kvmetrics::Gauge* waiters = nullptr;       // kv_waiting_writes（正在等共识的写请求数）
+  };
+  KvMetrics m_metrics;
+  static int requestIndex(RequestOp op, RequestResult result) {
+    return static_cast<int>(op) * kRequestResultCount + static_cast<int>(result);
+  }
+  void registerMetrics();
+  // 把当前状态（应用水位、key 数……）写进指标里的状态量表。给指标快照用，在日志线程上调用
+  void refreshStateMetrics();
+
  public:
   KvServer() = delete;
 

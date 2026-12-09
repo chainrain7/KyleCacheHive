@@ -7,6 +7,7 @@
 
 void myAssert(bool condition, std::string message) {
   if (!condition) {
+    kvlog::Flush();  // 前面的日志还在后台线程的队列里：先写出去，这条出错原因才排在它们后面
     std::cerr << "Error: " << message << std::endl;
     std::exit(EXIT_FAILURE);
   }
@@ -50,19 +51,4 @@ bool isReleasePort(unsigned short usPort) {
   }
   close(s);
   return true;
-}
-
-void DPrintf(const char *format, ...) {
-  if (Debug) {
-    // 获取当前的日期，然后取日志信息，写入相应的日志文件当中 a+
-    time_t now = time(nullptr);
-    tm *nowtm = localtime(&now);
-    va_list args;
-    va_start(args, format);
-    std::printf("[%d-%d-%d-%d-%d-%d] ", nowtm->tm_year + 1900, nowtm->tm_mon + 1, nowtm->tm_mday, nowtm->tm_hour,
-                nowtm->tm_min, nowtm->tm_sec);
-    std::vprintf(format, args);
-    std::printf("\n");
-    va_end(args);
-  }
 }

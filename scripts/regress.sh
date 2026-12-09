@@ -21,6 +21,8 @@
 #       让它当 leader -> 读到的必须是新值，不能是隔离前的旧值）
 #   t12 持久化恢复（刚应答的写入 kill -9 后不丢 / WAL 尾部写坏的三种情况都应截掉尾巴正常启动 / checkpoint 丢了拒绝启动 /
 #       KVRAFT_FSYNC=interval、never 下运行、kill -9 后重启数据都在）
+#   t13 可观测性（三个节点各写自己的日志文件：事件日志记下启动和当选 -> 给节点发 SIGUSR1 输出一份指标快照 ->
+#       写 10 个 key 之后再出一份，快照里的身份、任期、提交点、应用数和数据对得上 -> 节点输出里不再有协程库的调试打印）
 set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -93,7 +95,7 @@ WRITE_UNTIL_SNAPSHOT() {
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" "$BIN/kvRecoverTest" "$BIN/callerMain" "$BIN/provider" "$BIN/consumer" . 2>/dev/null
 cp -f "$BIN/kvBigValueTest" "$BIN/kvPartitionTest" "$BIN/kvCli" . 2>/dev/null
 
-ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12"
+ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13"
 # 用例名先校验：拼错的用例名（如 t99）以前会被 case 静默跳过，结尾照样打印 PASS
 for t in "$@"; do
   case " $ALL_CASES " in
@@ -440,6 +442,48 @@ EOF
     STOP_ALL
     sleep 1
   done
+  ;;
+t13)
+  echo "########## t13: 可观测性（每个节点写自己的日志文件 -> SIGUSR1 输出指标快照 -> 写入前后各出一份、内容和数据对得上 -> 协程库的调试打印不再输出）"
+  FRESH
+  # 日志文件名里的 %d 换成节点号；文件是追加写的，先清掉上一轮的
+  rm -f $WORK/t13-node*.log
+  KVRAFT_LOG_FILE=$WORK/t13-node%d.log START $WORK/fix_t13.log
+  WAIT_READY || { STOP_ALL; continue; }
+  # 快照没被要求过就不该有（默认不定期的输出）
+  PRE=$(grep -c '\[metrics\]' $WORK/t13-node0.log)
+  echo "snapshots_before_signal=$PRE（应为 0：没发信号也没有定时间隔时不出快照）"
+  if [ "$PRE" -ne 0 ]; then echo "!!! 没有发 SIGUSR1 节点就输出了指标快照"; fi
+  DUMP_METRICS() { for n in 0 1 2; do kill -USR1 "$(PID_OF "$n")" 2>/dev/null; done; }
+  # 等每个节点的日志里至少有 $1 份指标快照（信号处理只是设一个标志，日志线程最长 100ms 之后输出）
+  WAIT_SNAPSHOTS() {
+    local n i
+    for i in $(seq 1 50); do
+      for n in 0 1 2; do
+        [ "$(grep -c '\[metrics\] raft_term{' $WORK/t13-node$n.log 2>/dev/null)" -ge "$1" ] || { sleep 0.1; continue 2; }
+      done
+      return 0
+    done
+    return 1
+  }
+  OBSCHECK() { python3 "$SCRIPT_DIR/obscheck.py" --leader "$LEADER" "$@" --log 0=$WORK/t13-node0.log --log 1=$WORK/t13-node1.log --log 2=$WORK/t13-node2.log; }
+  echo "--- 刚启动，给三个节点各发一次 SIGUSR1："
+  DUMP_METRICS
+  WAIT_SNAPSHOTS 1 || echo "!!! 发了 SIGUSR1 之后 5 秒内没有等齐三个节点的指标快照"
+  OBSCHECK
+  echo "--- 写入 10 个 key（commit 到下标 11：下标 1 是 leader 当选时的空命令），再各发一次 SIGUSR1："
+  timeout 20 ./kvRecoverTest put -f test.conf > /dev/null
+  sleep 1   # 等两个 follower 也应用完
+  DUMP_METRICS
+  WAIT_SNAPSHOTS 2 || echo "!!! 第二次发 SIGUSR1 之后 5 秒内没有等齐新的指标快照"
+  OBSCHECK --puts 10
+  # 协程库的调试打印（原来每触发一次定时器打一行，每秒一两百行）默认不编进去
+  FIBER=$(grep -c -e '^tickle$' -e 'add event success' -e '^run exit$' -e 'scheduler init success' $WORK/fix_t13.log)
+  echo "fiber_debug_lines=$FIBER（应为 0）"
+  if [ "$FIBER" -ne 0 ]; then echo "!!! 节点的输出里还有协程库的调试打印"; fi
+  echo "$(timeout 20 ./kvRecoverTest get -f test.conf | tail -1) assert_or_exit=$(grep -c '^Error' $WORK/fix_t13.log)"
+  EXPECT_ALIVE
+  STOP_ALL
   ;;
 esac
 done

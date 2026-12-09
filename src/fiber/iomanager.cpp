@@ -95,7 +95,7 @@ int IOManager::addEvent(int fd, Event event, std::function<void()> cb) {
 
   int ret = epoll_ctl(epfd_, op, fd, &epevent);
   if (ret) {
-    std::cout << "addevent: epoll ctl error" << std::endl;
+    std::cerr << "[fiber] addevent: epoll ctl error, errno=" << errno << std::endl;
     return -1;
   }
   // 待执行IO事件数量
@@ -115,7 +115,7 @@ int IOManager::addEvent(int fd, Event event, std::function<void()> cb) {
     event_ctx.fiber = Fiber::GetThis();
     CondPanic(event_ctx.fiber->getState() == Fiber::RUNNING, "state=" + event_ctx.fiber->getState());
   }
-  std::cout << "add event success,fd = " << fd << std::endl;
+  FIBER_DEBUG_LOG("add event success,fd = " << fd);
   return 0;
 }
 // 删除事件 (删除前不会主动触发事件)
@@ -141,7 +141,7 @@ bool IOManager::delEvent(int fd, Event event) {
   // 注册删除事件
   int ret = epoll_ctl(epfd_, op, fd, &epevent);
   if (ret) {
-    std::cout << "delevent: epoll_ctl error" << std::endl;
+    std::cerr << "[fiber] delevent: epoll_ctl error, errno=" << errno << std::endl;
     return false;
   }
   --pendingEventCnt_;
@@ -174,7 +174,7 @@ bool IOManager::cancelEvent(int fd, Event event) {
   // 注册删除事件
   int ret = epoll_ctl(epfd_, op, fd, &epevent);
   if (ret) {
-    std::cout << "delevent: epoll_ctl error" << std::endl;
+    std::cerr << "[fiber] delevent: epoll_ctl error, errno=" << errno << std::endl;
     return false;
   }
   // 删除之前，触发以此事件
@@ -204,7 +204,7 @@ bool IOManager::cancelAll(int fd) {
   // 注册删除事件
   int ret = epoll_ctl(epfd_, op, fd, &epevent);
   if (ret) {
-    std::cout << "delevent: epoll_ctl error" << std::endl;
+    std::cerr << "[fiber] delevent: epoll_ctl error, errno=" << errno << std::endl;
     return false;
   }
   // 触发全部已注册事件
@@ -246,7 +246,7 @@ void IOManager::idle() {
     //  获取下一个定时器超时时间，同时判断调度器是否已经stop
     uint64_t next_timeout = 0;
     if (stopping(next_timeout)) {
-      std::cout << "name=" << getName() << "idle stopping exit";
+      FIBER_DEBUG_LOG("name=" << getName() << "idle stopping exit");
       break;
     }
 
@@ -268,7 +268,7 @@ void IOManager::idle() {
           // 系统调用被信号中断
           continue;
         }
-        std::cout << "epoll_wait [" << epfd_ << "] errno,err: " << errno << std::endl;
+        std::cerr << "[fiber] epoll operation failed, errno=" << errno << std::endl;
         break;
       } else {
         break;
@@ -302,7 +302,7 @@ void IOManager::idle() {
 
       // 错误事件 or 挂起事件(对端关闭)
       if (event.events & (EPOLLERR | EPOLLHUP)) {
-        std::cout << "error events" << std::endl;
+        std::cerr << "[fiber] epoll reported an error or hang-up event on fd " << fd_ctx->fd << std::endl;
         event.events |= (EPOLLIN | EPOLLOUT) & fd_ctx->events;
       }
       // 实际发生的事件类型
@@ -326,7 +326,7 @@ void IOManager::idle() {
 
       int ret2 = epoll_ctl(epfd_, op, fd_ctx->fd, &event);
       if (ret2) {
-        std::cout << "epoll_wait [" << epfd_ << "] errno,err: " << errno << std::endl;
+        std::cerr << "[fiber] epoll operation failed, errno=" << errno << std::endl;
         continue;
       }
       // 处理已就绪事件 （加入scheduler tasklist,未调度执行）

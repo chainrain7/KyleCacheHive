@@ -1,6 +1,6 @@
 # 单元测试
 
-KyleCacheHive 的单元测试（GoogleTest）。和 `scripts/regress.sh` 的集群回归是两回事：回归是起真实的 3 节点进程看端到端行为，这里是不起网络、在进程里直接测各个模块，全部跑完约 16 秒。
+KyleCacheHive 的单元测试（GoogleTest）。和 `scripts/regress.sh` 的集群回归是两回事：回归是起真实的 3 节点进程看端到端行为，这里是不起网络、在进程里直接测各个模块，全部跑完约 17 秒。
 
 ## 怎么跑
 
@@ -33,9 +33,13 @@ dpkg -x libgtest-dev_*.deb ../root
 | `persister_test` | 24 | checkpoint + WAL：落盘后才返回、重开恢复、截断回放、换段、快照随 checkpoint 保存、WAL 尾部在任意一个字节处断掉、中间一条记录损坏、残留的临时文件和旧段被清理、落盘回调、`KVRAFT_FSYNC` 的各种取值、随机操作对比参考模型；7 种必须拒绝启动的情况 |
 | `serialization_test` | 14 | raft 日志命令（Op）、RPC 分帧（`rpcframe`）、KV 状态机快照的编解码 |
 | `rprintfault_test` | 16 | RPC 故障注入：规则的合法/非法写法、规则表的匹配（方向、本机端口、对端端口、百分比、延迟区间、多条延迟规则取最长）、注释和坏行跳过、改了规则文件自动生效 |
+| `logger_test` | 17 | 异步日志（`src/common/logger.cpp`）：级别过滤、级别没开时参数不执行、行格式、多线程下各自的先后顺序、按节点号分文件、打不开文件时继续写、`Flush` / `Shutdown`、写盘跟不上时丢日志并补一条警告（用命名管道造"没人读"的局面）、WARN / ERROR 不丢、SIGUSR1 和定时的指标快照、有线程卡在 `Flush` 里时快照推迟 |
+| `metrics_test` | 14 | 指标（`src/common/metrics.cpp`）：计数器、量表、直方图的区间与累计计数、非法的区间边界、同名同标签是同一个对象、名字不能换类型、Prometheus 文本格式、标签转义、多线程更新不丢、并发更新时快照自洽 |
 | `raft_test` | 28 | Raft：21 个确定性的 handler 用例、6 个真实定时器的 3 节点集群用例、1 个从持久化状态恢复 |
 
-共 94 个用例。
+共 125 个用例。
+
+日志器的级别、输出文件和指标登记表都是进程级的，所以 `logger_test`、`metrics_test` 各自占一个程序，用例之间靠 fixture 保存和恢复进程级设置（不能 `--gtest_shuffle` 乱序跑）。
 
 **死亡测试**（断言失败或拒绝启动时进程以指定的退出码终止）放在单独的 suite 里（名字带 `DeathTest`），用 gtest 的 threadsafe 风格：子进程重新执行测试程序、只跑到那条语句，父进程里有没有别的线程都不影响。
 
@@ -70,6 +74,8 @@ dpkg -x libgtest-dev_*.deb ../root
 | checkpoint 请求占一个记录序号 | `RecordsAfterCheckpointContinueInTheNewSegment`、`RandomOperationsSurviveReopen` |
 | 故障规则解析不再拒绝多余字段 | `RejectsMalformedRules` |
 
+2026-12-09 做可观测性（日志器、指标）的时候**没有再做变异测试**，那一轮的验证是单测全过 + 集群回归 t1~t13。`raft_test` 里顺带用指标断言了几处行为（冲突截断扔掉的条数、装了几次快照、丢多数派后按原因计一次退位、租约读的计数）。
+
 ## 消毒器
 
 CMake 选项 `KVRAFT_SANITIZE=address|thread`（默认留空 = 不开）。开了之后程序慢好几倍，单独用一个构建目录：
@@ -80,13 +86,13 @@ cmake --build build-asan -j$(nproc)
 ctest --test-dir build-asan -L unit --output-on-failure
 ```
 
-- **AddressSanitizer：可用。** 2026-12-09 实测 5 个程序 94 个用例全过，没有内存错误，也没有泄漏（`raft_test` 除外：它的线程是故意不回收的，只对它关掉了 LeakSanitizer）。
+- **AddressSanitizer：可用。** 2026-12-09 实测 5 个程序 94 个用例全过，没有内存错误，也没有泄漏（`raft_test` 除外：它的线程是故意不回收的，只对它关掉了 LeakSanitizer）。之后新增的 `logger_test`、`metrics_test` 没有在 ASAN 下跑过
 - **ThreadSanitizer：在这台机器的工具链上不可用**（gcc 11.4 + Ubuntu 22.04 的 libtsan + WSL2 内核 6.18）。三个原因都做过实验确认，不是代码问题：
   1. 内核的 mmap 随机化范围变大了，旧 TSAN 一启动就报 `FATAL: ThreadSanitizer: unexpected memory mapping`。要关掉地址随机化才能跑：`setarch -R ./build-tsan/tests/xxx`
   2. libstdc++ 的 `condition_variable::wait_for` / `wait_until` 在 glibc ≥ 2.32 上走 `pthread_cond_clockwait`，而这份 libtsan 里没有它的拦截器。结果凡是用了带超时的等待，TSAN 就跟丢了锁的状态，报出成片的 `double lock of a mutex` 和 `data race`。用一个只有"一把锁 + 条件变量 + 队列"的几十行程序对照过：等待用 `wait` 是 0 条报告，换成 `wait_for` 或 `wait_until` 各 23 条。Persister 和 Raft 都靠带超时的等待，所以它们的 TSAN 报告不能采信
   3. fiber 库用 `makecontext` / `swapcontext` 切栈，TSAN 在切过去的那条线程上直接段错误（崩在它自己的 `__tsan::FuncEntry` 里），`raft_test` 一个用例都跑不了
 
-  不用条件变量的三个程序（`skiplist_test`、`serialization_test`、`rprintfault_test`）在 TSAN 下是干净的。要查 Raft / Persister 的数据竞争，需要换一个 TSAN 运行库更新的工具链（例如较新的 clang），这里没有验证过。
+  不用条件变量的三个程序（`skiplist_test`、`serialization_test`、`rprintfault_test`）在 TSAN 下是干净的；`metrics_test` 也不用条件变量，但没有在 TSAN 下跑过。`logger_test` 靠带超时的等待工作，TSAN 下同样会有误报。要查 Raft / Persister 的数据竞争，需要换一个 TSAN 运行库更新的工具链（例如较新的 clang），这里没有验证过。
 
 ## 没有覆盖到的
 

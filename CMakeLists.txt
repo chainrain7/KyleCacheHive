@@ -15,10 +15,17 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# 调试日志开关（DPrintf 与热路径打印），默认关闭；压测必须保持关闭
+# 调试日志开关：打开之后各处的 DPrintf（现在是 KVLOG_DEBUG）才编进程序，默认关闭；压测必须保持关闭。
+# 运行时的最低输出级别由环境变量 KVRAFT_LOG_LEVEL 决定（debug / info / warn / error），见 src/common/include/logger.h
 option(KVRAFT_DEBUG "Enable verbose raft/kvserver debug logging" OFF)
 if(KVRAFT_DEBUG)
   add_compile_definitions(KVRAFT_DEBUG=1)
+endif()
+
+# 协程库（src/fiber）自己的调试打印：都在热路径上（每触发一次定时器都会打印），默认不编进去
+option(KVRAFT_FIBER_DEBUG "Enable the fiber library's own debug prints" OFF)
+if(KVRAFT_FIBER_DEBUG)
+  add_compile_definitions(KVRAFT_FIBER_DEBUG=1)
 endif()
 
 # 消毒器（CMake 选项 KVRAFT_SANITIZE，默认留空 = 不开）：address 查内存错误，thread 查数据竞争。

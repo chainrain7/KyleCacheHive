@@ -18,18 +18,18 @@ Scheduler::Scheduler(size_t threads, bool use_caller, const std::string &name) {
 
   // use_caller:是否将当前线程也作为被调度线程
   if (use_caller) {
-    std::cout << LOG_HEAD << "current thread as called thread" << std::endl;
+    FIBER_DEBUG_LOG(LOG_HEAD << "current thread as called thread");
     // 总线程数减1
     --threads;
     // 初始化caller线程的主协程
     Fiber::GetThis();
-    std::cout << LOG_HEAD << "init caller thread's main fiber success" << std::endl;
+    FIBER_DEBUG_LOG(LOG_HEAD << "init caller thread's main fiber success");
     CondPanic(GetThis() == nullptr, "GetThis err:cur scheduler is not nullptr");
     // 设置当前线程为调度器线程（caller thread）
     cur_scheduler = this;
     // 初始化当前线程的调度协程 （该线程不会被调度器带哦都），调度结束后，返回主协程
     rootFiber_.reset(new Fiber(std::bind(&Scheduler::run, this), 0, false));
-    std::cout << LOG_HEAD << "init caller thread's caller fiber success" << std::endl;
+    FIBER_DEBUG_LOG(LOG_HEAD << "init caller thread's caller fiber success");
 
     Thread::SetName(name_);
     cur_scheduler_fiber = rootFiber_.get();
@@ -39,7 +39,7 @@ Scheduler::Scheduler(size_t threads, bool use_caller, const std::string &name) {
     rootThread_ = -1;
   }
   threadCnt_ = threads;
-  std::cout << "-------scheduler init success-------" << std::endl;
+  FIBER_DEBUG_LOG("-------scheduler init success-------");
 }
 
 Scheduler *Scheduler::GetThis() { return cur_scheduler; }
@@ -55,10 +55,10 @@ Scheduler::~Scheduler() {
 // 调度器启动
 // 初始化调度线程池
 void Scheduler::start() {
-  std::cout << LOG_HEAD << "scheduler start" << std::endl;
+  FIBER_DEBUG_LOG(LOG_HEAD << "scheduler start");
   Mutex::Lock lock(mutex_);
   if (isStopped_) {
-    std::cout << "scheduler has stopped" << std::endl;
+    FIBER_DEBUG_LOG(LOG_HEAD << "scheduler has stopped");
     return;
   }
   CondPanic(threadPool_.empty(), "thread pool is not empty");
@@ -71,7 +71,7 @@ void Scheduler::start() {
 
 // 调度协程
 void Scheduler::run() {
-  std::cout << LOG_HEAD << "begin run" << std::endl;
+  FIBER_DEBUG_LOG(LOG_HEAD << "begin run");
   set_hook_enable(true);
   setThis();
   if (GetThreadId() != rootThread_) {
@@ -135,7 +135,7 @@ void Scheduler::run() {
     } else {
       // 任务队列为空
       if (idleFiber->getState() == Fiber::TERM) {
-        std::cout << "idle fiber term" << std::endl;
+        FIBER_DEBUG_LOG("idle fiber term");
         break;
       }
       // idle协程不断空轮转
@@ -144,10 +144,10 @@ void Scheduler::run() {
       --idleThreadCnt_;
     }
   }
-  std::cout << "run exit" << std::endl;
+  FIBER_DEBUG_LOG("run exit");
 }
 
-void Scheduler::tickle() { std::cout << "tickle" << std::endl; }
+void Scheduler::tickle() { FIBER_DEBUG_LOG("tickle"); }
 
 bool Scheduler::stopping() {
   Mutex::Lock lock(mutex_);
@@ -163,7 +163,7 @@ void Scheduler::idle() {
 // 使用caller线程，则调度线程依赖stop()来执行caller线程的调度协程
 // 不使用caller线程，只用caller线程去调度，则调度器真正开始执行的位置是stop()
 void Scheduler::stop() {
-  std::cout << LOG_HEAD << "stop" << std::endl;
+  FIBER_DEBUG_LOG(LOG_HEAD << "stop");
   if (stopping()) {
     return;
   }
@@ -187,7 +187,7 @@ void Scheduler::stop() {
   if (rootFiber_) {
     // 切换到调度协程，开始调度
     rootFiber_->resume();
-    std::cout << "root fiber end" << std::endl;
+    FIBER_DEBUG_LOG("root fiber end");
   }
 
   std::vector<Thread::ptr> threads;

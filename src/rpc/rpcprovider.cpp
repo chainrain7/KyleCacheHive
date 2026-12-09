@@ -11,6 +11,44 @@
 #include "rpcframe.h"
 #include "rprintfault.h"
 #include "util.h"
+
+namespace {
+
+// RPC 框架自己的指标。进程里第一次用到时登记一次，之后无锁更新（登记表里有一把锁，不能每个请求都去查）
+enum ProtocolError {
+  kFrameTooLarge = 0,
+  kHeaderUnparsable,
+  kArgsUnreadable,
+  kRequestUnparsable,
+  kUnknownService,
+  kUnknownMethod,
+  kResponseUnserializable,
+  kProtocolErrorCount
+};
+const char *const kProtocolErrorNames[kProtocolErrorCount] = {"frame_too_large", "header_unparsable", "args_unreadable",
+                                                             "request_unparsable", "unknown_service", "unknown_method",
+                                                             "response_unserializable"};
+
+struct ProviderMetrics {
+  kvmetrics::Counter *deferred = kvmetrics::GetCounter("rpc_deferred_total");  // 转交业务线程池执行的请求
+  kvmetrics::Counter *faultDropped = kvmetrics::GetCounter("rpc_fault_injected_total", {{"effect", "dropped"}});
+  kvmetrics::Counter *faultDelayed = kvmetrics::GetCounter("rpc_fault_injected_total", {{"effect", "delayed"}});
+  kvmetrics::Counter *errors[kProtocolErrorCount]{};
+
+  ProviderMetrics() {
+    for (int i = 0; i < kProtocolErrorCount; ++i) {
+      errors[i] = kvmetrics::GetCounter("rpc_protocol_errors_total", {{"reason", kProtocolErrorNames[i]}});
+    }
+  }
+};
+
+ProviderMetrics &PM() {
+  static ProviderMetrics metrics;
+  return metrics;
+}
+
+}  // namespace
+
 /*
 service_name =>  service描述
                         =》 service* 记录服务对象
@@ -53,13 +91,20 @@ void RpcProvider::NotifyService(google::protobuf::Service *service) {
   // 获取服务对象service的方法的数量
   int methodCnt = pserviceDesc->method_count();
 
-  std::cout << "service_name:" << service_name << std::endl;
+  KVLOG_INFO("rpc service published: service=%s methods=%d", service_name.c_str(), methodCnt);
 
   for (int i = 0; i < methodCnt; ++i) {
     // 获取了服务对象指定下标的服务方法的描述（抽象描述） UserService   Login
     const google::protobuf::MethodDescriptor *pmethodDesc = pserviceDesc->method(i);
     std::string method_name = pmethodDesc->name();
-    service_info.m_methodMap.insert({method_name, pmethodDesc});
+    // 每个方法的指标登记一次，之后在 HandleFrame 里无锁更新
+    const kvmetrics::Labels labels = {{"service", service_name}, {"method", method_name}};
+    MethodInfo info{};
+    info.descriptor = pmethodDesc;
+    info.received = kvmetrics::GetCounter("rpc_requests_total", labels);
+    info.seconds = kvmetrics::GetLatencyHistogram("rpc_handler_seconds", labels);
+    info.queueSeconds = kvmetrics::GetLatencyHistogram("rpc_queue_seconds", labels);
+    service_info.m_methodMap.insert({method_name, info});
   }
   service_info.m_service = service;
   m_serviceMap.insert({service_name, service_info});
@@ -87,7 +132,7 @@ void RpcProvider::AppendNodeInfo(const std::string &configFileName, int nodeInde
   const std::string node = "node" + std::to_string(nodeIndex);
   std::ofstream outfile(configFileName, std::ios::app);  //打开文件并追加写入
   if (!outfile.is_open()) {
-    std::cout << "打开节点信息文件失败：" << configFileName << std::endl;
+    KVLOG_ERROR("rpc provider cannot open the node info file %s", configFileName.c_str());
     exit(EXIT_FAILURE);
   }
   // 两行拼成一次写出：追加模式下单次 write 不会被其他节点的追加穿插，读的一方不会看到行内残缺的内容
@@ -123,7 +168,7 @@ void RpcProvider::Run(int nodeIndex, short port, const std::string &configFileNa
   m_muduo_server->setThreadNum(4);
 
   // rpc服务端准备启动，打印信息
-  std::cout << "RpcProvider start service at ip:" << ip << " port:" << port << std::endl;
+  KVLOG_INFO("rpc provider listening: ip=%s port=%d", ip.c_str(), static_cast<int>(port));
 
   // 启动网络服务
   m_muduo_server->start();
@@ -177,7 +222,8 @@ void RpcProvider::OnMessage(const muduo::net::TcpConnectionPtr &conn, muduo::net
     }
     const uint32_t frameLen = rpcframe::DecodeLength(buffer->peek());
     if (frameLen > rpcframe::kMaxFrameLength) {
-      std::cout << "rpc frame length " << frameLen << " exceeds limit, close connection" << std::endl;
+      PM().errors[kFrameTooLarge]->Inc();
+      KVLOG_ERROR("rpc frame length %u exceeds the limit %u, closing the connection", frameLen, rpcframe::kMaxFrameLength);
       conn->forceClose();
       return;
     }
@@ -220,7 +266,8 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
     args_size = rpcHeader.args_size();
   } else {
     // 数据头反序列化失败
-    std::cout << "rpc header parse error!" << std::endl;
+    PM().errors[kHeaderUnparsable]->Inc();
+    KVLOG_ERROR("rpc header parse error, closing the connection");
     return false;
   }
 
@@ -229,9 +276,13 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
   // 延迟：不能睡在收包的网络线程里，后面把这个请求直接交给业务线程池，由它睡完再执行
   const int callerPort = static_cast<int>(rpcHeader.caller_port());
   if (rpcfault::ShouldDropIn(callerPort)) {
+    PM().faultDropped->Inc();
     return true;
   }
   const int inDelayMs = rpcfault::DelayMsIn(callerPort);
+  if (inDelayMs > 0) {
+    PM().faultDelayed->Inc();
+  }
 
   // 获取rpc方法参数的字符流数据
   std::string args_str;
@@ -240,6 +291,7 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
 
   if (!read_args_success) {
     // 处理错误：参数数据读取失败
+    PM().errors[kArgsUnreadable]->Inc();
     return false;
   }
 
@@ -255,23 +307,23 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
   // 获取service对象和method对象
   auto it = m_serviceMap.find(service_name);
   if (it == m_serviceMap.end()) {
-    std::cout << "服务：" << service_name << " is not exist!" << std::endl;
-    std::cout << "当前已经有的服务列表为:";
-    for (auto item : m_serviceMap) {
-      std::cout << item.first << " ";
-    }
-    std::cout << std::endl;
+    // 新旧版本的可执行文件混在一起用时就会出现这个（RPC 协议变了，对端发来的是不认识的服务）
+    PM().errors[kUnknownService]->Inc();
+    KVLOG_WARN("rpc request for an unknown service %s (from caller port %d)", service_name.c_str(), callerPort);
     return true;  // 应用层错误（未知服务）：帧已完整消费，连接仍然可用，只是不回响应
   }
 
   auto mit = it->second.m_methodMap.find(method_name);
   if (mit == it->second.m_methodMap.end()) {
-    std::cout << service_name << ":" << method_name << " is not exist!" << std::endl;
+    PM().errors[kUnknownMethod]->Inc();
+    KVLOG_WARN("rpc request for an unknown method %s:%s (from caller port %d)", service_name.c_str(), method_name.c_str(),
+               callerPort);
     return true;
   }
 
   google::protobuf::Service *service = it->second.m_service;       // 获取service对象  new UserService
-  const google::protobuf::MethodDescriptor *method = mit->second;  // 获取method对象  Login
+  const google::protobuf::MethodDescriptor *method = mit->second.descriptor;  // 获取method对象  Login
+  MethodInfo &info = mit->second;
 
   // 生成rpc方法调用的请求request和响应response参数,由于是rpc的请求，因此请求需要通过request来序列化
   // 请求/响应消息都必须释放：原实现 New() 之后从不 delete，每个 RPC 都泄漏两个消息对象
@@ -279,7 +331,9 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
   // 响应对象由下面创建的回调对象一直持有到发送完成
   std::shared_ptr<google::protobuf::Message> request(service->GetRequestPrototype(method).New());
   if (!request->ParseFromString(args_str)) {
-    std::cout << "request parse error" << std::endl;
+    PM().errors[kRequestUnparsable]->Inc();
+    KVLOG_ERROR("rpc request parse error: service=%s method=%s args_size=%u", service_name.c_str(), method_name.c_str(),
+                args_size);
     return true;
   }
   std::shared_ptr<google::protobuf::Message> response(service->GetResponsePrototype(method).New());
@@ -289,8 +343,19 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
   PendingDispatch dispatch;
   dispatch.deferred = std::make_shared<bool>(false);
   google::protobuf::Closure *done = new ResponseClosure(this, conn, response, dispatch.deferred);
-  dispatch.run = [service, method, request, response, done]() {
+  const auto arrival = std::chrono::steady_clock::now();
+  info.received->Inc();
+  dispatch.run = [service, method, &info, request, response, done, deferred = dispatch.deferred, arrival]() {
+    const auto begin = std::chrono::steady_clock::now();
+    // 在业务线程里执行（t_pending 为空）的才是转交过来的那次重跑：它从到达到开始执行之间在队列里等了一段
+    if (t_pending == nullptr) {
+      info.queueSeconds->Observe(std::chrono::duration<double>(begin - arrival).count());
+    }
     service->CallMethod(method, nullptr, request.get(), response.get(), done);
+    // 网络线程里那次作废的调用（handler 要求转交后立刻返回）不是一次完整的处理，不计时
+    if (!*deferred) {
+      info.seconds->Observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+    }
   };
 
   // handler 先在当前网络线程里直接执行（与转交线程池相比，省掉"唤醒工作线程"和"回包时切回网络线程"
@@ -315,6 +380,7 @@ bool RpcProvider::HandleFrame(const muduo::net::TcpConnectionPtr &conn, const st
   if (*dispatch.deferred) {
     // 重新执行是一次完整的调用，它结束时的回包必须发出去：先把标志清掉再提交
     *dispatch.deferred = false;
+    PM().deferred->Inc();
     m_handlerPool.Submit(std::move(dispatch.run));
   }
   return true;
@@ -340,13 +406,14 @@ void RpcProvider::SendRpcResponse(const muduo::net::TcpConnectionPtr &conn,
     // 响应同样带长度前缀：否则字段全是默认值的空响应是 0 字节，客户端什么都收不到
     conn->send(rpcframe::Encode(response_str));
   } else {
-    std::cout << "serialize response_str error!" << std::endl;
+    PM().errors[kResponseUnserializable]->Inc();
+    KVLOG_ERROR("rpc response cannot be serialized");
   }
   //    conn->shutdown(); // 模拟http的短链接服务，由rpcprovider主动断开连接  //改为长连接，不主动断开
 }
 
 RpcProvider::~RpcProvider() {
-  std::cout << "[func - RpcProvider::~RpcProvider()]: ip和port信息：" << m_muduo_server->ipPort() << std::endl;
+  KVLOG_INFO("rpc provider stopping");
   m_eventLoop.quit();
   //    m_muduo_server.   怎么没有stop函数，奇奇怪怪，看csdn上面的教程也没有要停止，甚至上面那个都没有
 }

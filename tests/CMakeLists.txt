@@ -7,10 +7,10 @@ find_package(Threads REQUIRED)
 set(TEST_OUTPUT_DIR ${PROJECT_BINARY_DIR}/tests)
 
 # 公共依赖：整个项目编成的一个静态库 + 它用到的外部库（和 example 里的 raftCoreRun 一样显式列出）+ gtest。
-# rpc_lib 里是 src/common 的 util.cpp（myAssert、DPrintf、format），skip_list_on_raft 自己不带它
+# rpc_lib 里是 src/common 的 util.cpp（myAssert、DPrintf、format）和日志器、指标，skip_list_on_raft 自己不带它
 #（测试自己提供 main，见 test_util.h 的 RunTests）。
 # 每个测试文件单独一个可执行文件：一个测试崩了（断言失败是 exit(1)）不影响别的，
-# 环境变量这类进程级的设置也互不干扰
+# 环境变量这类进程级的设置也互不干扰——日志器的级别、输出文件和指标登记表都是进程级的，所以它们也各占一个程序
 set(TEST_LINK_LIBS skip_list_on_raft rpc_lib protobuf boost_serialization muduo_net muduo_base pthread dl GTest::gtest)
 
 function(kvraft_add_test name)
@@ -26,6 +26,8 @@ kvraft_add_test(skiplist_test)
 kvraft_add_test(persister_test)
 kvraft_add_test(serialization_test)
 kvraft_add_test(rprintfault_test)
+kvraft_add_test(logger_test)
+kvraft_add_test(metrics_test)
 kvraft_add_test(raft_test raft_test_harness.cpp)
 
 # Raft 的定时器协程、applier 线程、写线程都是无限循环，Raft 对象构造出来就停不掉：

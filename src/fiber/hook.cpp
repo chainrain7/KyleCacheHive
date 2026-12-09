@@ -115,7 +115,7 @@ retry:
 
     int rt = iom->addEvent(fd, (Event)(event));
     if (rt) {
-      std::cout << hook_fun_name << " addEvent(" << fd << ", " << event << ")";
+      std::cerr << "[fiber] " << hook_fun_name << " addEvent(" << fd << ", " << event << ") failed" << std::endl;
       if (timer) {
         timer->cancel();
       }
@@ -277,7 +277,7 @@ int connect_with_timeout(int fd, const struct sockaddr *addr, socklen_t addrlen,
     if (timer) {
       timer->cancel();
     }
-    std::cout << "connect addEvent(" << fd << ", WRITE) error" << std::endl;
+    std::cerr << "[fiber] connect addEvent(" << fd << ", WRITE) failed" << std::endl;
   }
 
   int error = 0;

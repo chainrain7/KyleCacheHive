@@ -16,6 +16,7 @@
 #include "Persister.h"
 #include "boost/any.hpp"
 #include "config.h"
+#include "metrics.h"
 #include "monsoon.h"
 #include "raftRpcUtil.h"
 #include "util.h"
@@ -129,6 +130,42 @@ class Raft : public raftRpcProctoc::raftRpc {
   // 由持久化写线程的回调推进（onWALDurable）
   int m_durableLogIndex = 0;
 
+  // ---- 指标（kvmetrics，见 metrics.h）。init 里登记一次，之后都是无锁的原子更新 ----
+  // 选举轮次的种类，进指标 raft_election_rounds_total 的 kind 标签
+  enum ElectionKind { kPreVoteRound = 0, kVoteRound = 1, kElectionKindCount = 2 };
+  // leader / candidate 退回 follower 的原因，进指标 raft_step_down_total 的 reason 标签
+  enum StepDownReason { kStepDownHigherTerm = 0, kStepDownLostQuorum = 1, kStepDownReasonCount = 2 };
+  // 外发 RPC 的种类，进指标的 method 标签
+  enum RpcKind { kRpcAppendEntries = 0, kRpcRequestVote = 1, kRpcInstallSnapshot = 2, kRpcKindCount = 3 };
+  // 读请求走的那条路，进指标 raft_reads_total 的 path 标签
+  enum ReadPath { kReadLease = 0, kReadReadIndex = 1, kReadPathCount = 2 };
+  struct RaftMetrics {
+    kvmetrics::Counter* electionRounds[kElectionKindCount]{};  // raft_election_rounds_total{kind="prevote"|"vote"}，下标是 ElectionKind
+    kvmetrics::Counter* electionsWon = nullptr;             // raft_elections_won_total
+    kvmetrics::Counter* stepDowns[kStepDownReasonCount]{};  // raft_step_down_total{reason}，下标是 StepDownReason
+    kvmetrics::Counter* logEntriesDiscarded = nullptr;      // raft_log_entries_discarded_total（冲突截断掉的日志条数）
+    kvmetrics::Counter* snapshotInstalls = nullptr;         // raft_snapshot_installs_total（从 leader 那里装到的快照）
+    kvmetrics::Counter* snapshotsCreated = nullptr;         // raft_snapshots_created_total（状态机发起的快照）
+    kvmetrics::Counter* reads[kReadPathCount]{};            // raft_reads_total{path="lease"|"readindex"}，下标是 ReadPath
+    kvmetrics::Counter* readIndexUnconfirmed = nullptr;      // raft_read_index_unconfirmed_total（确认轮没凑到多数派）
+    kvmetrics::Counter* persistWaitTimeouts = nullptr;       // raft_persist_wait_timeouts_total（等 WAL 落盘超时）
+    // 按种类和对方节点各一个，下标 = 种类 * 节点数 + 节点号（rpcMetricIndex）
+    std::vector<kvmetrics::Counter*> rpcSent;     // raft_rpc_sent_total{method,peer}
+    std::vector<kvmetrics::Counter*> rpcFailed;   // raft_rpc_failed_total{method,peer}（没收到应答：超时、连不上）
+    std::vector<kvmetrics::Histogram*> rpcSeconds;  // raft_rpc_seconds{method,peer}（从发出到收到应答）
+    // 状态量表：输出指标快照的时候由 RefreshStateMetrics 从 raft 状态里读出来填上，热路径上不维护
+    kvmetrics::Gauge* term = nullptr;            // raft_term
+    kvmetrics::Gauge* isLeader = nullptr;        // raft_is_leader
+    kvmetrics::Gauge* commitIndex = nullptr;     // raft_commit_index
+    kvmetrics::Gauge* lastApplied = nullptr;     // raft_last_applied
+    kvmetrics::Gauge* lastLogIndex = nullptr;    // raft_log_last_index
+    kvmetrics::Gauge* durableLogIndex = nullptr;  // raft_log_durable_index
+    kvmetrics::Gauge* snapshotIndex = nullptr;   // raft_snapshot_index
+  };
+  RaftMetrics m_metrics;
+  void registerMetrics();  // init 里调用一次，之后指针不再变
+  int rpcMetricIndex(RpcKind kind, int peer) const { return kind * static_cast<int>(m_peers.size()) + peer; }
+
  public:
   // 处理一次 AppendEntries / RequestVote。返回值是应答之前必须等到落盘的 WAL 记录序号（0 = 不用等）。
   // 请求会改动持久化状态（任期、日志、投票）而当前又在网络线程上时，会把 handler 转交业务线程池
@@ -222,6 +259,10 @@ class Raft : public raftRpcProctoc::raftRpc {
   // 当前状态的只读快照（持锁读，不在热路径上用）。init 之前成员还没有定义，返回全零的空快照（isLeader = false）
   RaftStateView GetStateView();
 
+  // 把当前状态（任期、身份、提交点、应用水位……）写进指标里的那几个状态量表。
+  // 给指标快照用：在日志线程上调用，不占业务线程；快照是"输出那一刻"的值
+  void RefreshStateMetrics();
+
   /**
    * \brief 线性一致读 ReadIndex（raft thesis §6.4 / etcd）：
    * leader 记录当前 (term, commitIndex)，向所有 follower 发一轮心跳确认多数派
@@ -273,6 +314,12 @@ class Raft : public raftRpcProctoc::raftRpc {
   bool quorumAckedWithin(std::chrono::milliseconds window, std::chrono::steady_clock::time_point now);
   // 记下 follower 对本任期（term）心跳的确认，sendTime 是那次 AE 的发送时刻
   void recordLeaderAckLocked(int server, int term, std::chrono::steady_clock::time_point sendTime);
+
+  // ---- 持锁调用的状态转换辅助 ----
+  // 回到 follower：身份、任期、投票对象一起改。newTerm 比当前任期大的时候换任期、清投票对象，并把新任期落盘
+  //（返回那条 WAL 记录的序号；任期没变为 0）。之前是 leader / candidate 的话算一次退位，记一条事件日志和一个指标；
+  // follower 之间换任期是每次选举的常态，不算。reason 只用于日志和指标
+  uint64_t becomeFollowerLocked(int newTerm, StepDownReason reason);
 };
 
 #endif  // RAFT_H

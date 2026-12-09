@@ -2,7 +2,9 @@
 
 #include <rpcprovider.h>
 
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <unistd.h>
 
@@ -38,8 +40,8 @@ std::vector<std::pair<std::string, short>> WaitForClusterConfig(const std::strin
       return ipPortVt;
     }
     if (std::chrono::steady_clock::now() > deadline) {
-      std::cout << "等了 " << timeoutMs / 1000 << " 秒，" << configFileName << " 里仍然只有 " << ipPortVt.size() << "/"
-                << nodeNum << " 个节点的地址，节点无法启动" << std::endl;
+      KVLOG_ERROR("kv server cannot start: only %d of %d nodes have registered their address in %s after %d seconds",
+                  static_cast<int>(ipPortVt.size()), nodeNum, configFileName.c_str(), timeoutMs / 1000);
       exit(EXIT_FAILURE);
     }
     usleep(20 * 1000);
@@ -113,6 +115,7 @@ void KvServer::ExecutePutOpOnKVDB(Op op) {
 void KvServer::Get(const raftKVRpcProctoc::GetArgs *args, raftKVRpcProctoc::GetReply *reply) {
   // 不是 leader 直接拒绝，不阻塞，留在网络线程里处理
   if (!m_raftNode->IsLeader()) {
+    m_metrics.requests[requestIndex(kOpGet, kResultErrWrongLeader)]->Inc();
     reply->set_err(ErrWrongLeader);
     return;
   }
@@ -130,6 +133,7 @@ void KvServer::Get(const raftKVRpcProctoc::GetArgs *args, raftKVRpcProctoc::GetR
       return;
     }
     if (!m_raftNode->GetReadIndex(&readIndex)) {
+      m_metrics.requests[requestIndex(kOpGet, kResultErrWrongLeader)]->Inc();
       reply->set_err(ErrWrongLeader);  //不是leader或多数派确认失败，让clerk换节点重试
       return;
     }
@@ -148,6 +152,7 @@ void KvServer::Get(const raftKVRpcProctoc::GetArgs *args, raftKVRpcProctoc::GetR
         m_applyCv.wait_for(lg, std::chrono::milliseconds(CONSENSUS_TIMEOUT),
                            [this, &readIndex]() { return m_lastAppliedIndex >= readIndex; });
     if (!caughtUp) {
+      m_metrics.requests[requestIndex(kOpGet, kResultErrWrongLeader)]->Inc();
       reply->set_err(ErrWrongLeader);  //超时未追平（可能已易主），让clerk换节点重试
       return;
     }
@@ -156,9 +161,11 @@ void KvServer::Get(const raftKVRpcProctoc::GetArgs *args, raftKVRpcProctoc::GetR
   std::string value;
   bool exist = m_skipList.search_element(args->key(), value);
   if (exist) {
+    m_metrics.requests[requestIndex(kOpGet, kResultOk)]->Inc();
     reply->set_err(OK);
     reply->set_value(value);
   } else {
+    m_metrics.requests[requestIndex(kOpGet, kResultErrNoKey)]->Inc();
     reply->set_err(ErrNoKey);
     reply->set_value("");
   }
@@ -189,12 +196,20 @@ void KvServer::GetCommandFromRaft(ApplyMsg message) {
   if (!ifRequestDuplicate(op.ClientId, op.RequestId)) {
     // execute command
     if (op.Operation == "Put") {
+      m_metrics.appliedPuts->Inc();
       ExecutePutOpOnKVDB(op);
     }
     if (op.Operation == "Append") {
+      m_metrics.appliedAppends->Inc();
       ExecuteAppendOpOnKVDB(op);
     }
     //  kv.lastRequestId[op.ClientId] = op.RequestId  在Executexxx函数里面更新的
+    //  其余的是 leader 当选时追加的空命令（Operation 为空）：不执行任何操作，也要记一笔
+    if (op.Operation != "Put" && op.Operation != "Append") {
+      m_metrics.appliedNoop->Inc();
+    }
+  } else {
+    m_metrics.duplicates->Inc();
   }
   //到这里kvDB已经制作了快照
   if (m_maxRaftState != -1) {
@@ -225,6 +240,7 @@ void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcP
   op.Value = args->value();
   op.ClientId = args->clientid();
   op.RequestId = args->requestid();
+  const RequestOp kind = op.Operation == "Put" ? RequestOp(kOpPut) : RequestOp(kOpAppend);
   int raftIndex = -1;
   int _ = -1;
   bool isleader = false;
@@ -234,9 +250,11 @@ void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcP
   if (m_raftNode->IsLeader() && RpcProvider::DeferToWorkerPool()) {
     return;
   }
+  const auto start = std::chrono::steady_clock::now();
   m_raftNode->Start(op, &raftIndex, &_, &isleader);
 
   if (!isleader) {
+    m_metrics.requests[requestIndex(kind, kResultErrWrongLeader)]->Inc();
     DPrintf(
         "[func -KvServer::PutAppend -kvserver{%d}]From Client %s (Request %d) To Server %d, key %s, raftIndex %d , but "
         "not leader",
@@ -266,27 +284,33 @@ void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcP
   Op raftCommitOp;
 
   if (!chForRaftIndex->timeOutPop(CONSENSUS_TIMEOUT, &raftCommitOp)) {
+    m_metrics.consensusSeconds->Observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     DPrintf(
         "[func -KvServer::PutAppend -kvserver{%d}]TIMEOUT PUTAPPEND !!!! Server %d , get Command <-- Index:%d , "
-        "ClientId %s, RequestId %d, Opreation %s Key :%s, Value :%s",
+        "ClientId %s, RequestId %d, Opreation %s Key :%s, Value:%s",
         m_me, m_me, raftIndex, op.ClientId.c_str(), op.RequestId, op.Operation.c_str(), op.Key.c_str(),
         op.Value.c_str());
 
     if (ifRequestDuplicate(op.ClientId, op.RequestId)) {
+      m_metrics.requests[requestIndex(kind, kResultOk)]->Inc();
       reply->set_err(OK);  // 超时了,但因为是重复的请求，返回ok，实际上就算没有超时，在真正执行的时候也要判断是否重复
     } else {
+      m_metrics.requests[requestIndex(kind, kResultErrWrongLeader)]->Inc();
       reply->set_err(ErrWrongLeader);  ///这里返回这个的目的让clerk重新尝试
     }
   } else {
+    m_metrics.consensusSeconds->Observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     DPrintf(
         "[func -KvServer::PutAppend -kvserver{%d}]WaitChanGetRaftApplyMessage<--Server %d , get Command <-- Index:%d , "
-        "ClientId %s, RequestId %d, Opreation %s, Key :%s, Value :%s",
+        "ClientId %s, RequestId %d, Opreation %s, Key :%s, Value:%s",
         m_me, m_me, raftIndex, op.ClientId.c_str(), op.RequestId, op.Operation.c_str(), op.Key.c_str(),
         op.Value.c_str());
     if (raftCommitOp.ClientId == op.ClientId && raftCommitOp.RequestId == op.RequestId) {
       //可能发生leader的变更导致日志被覆盖，因此必须检查
+      m_metrics.requests[requestIndex(kind, kResultOk)]->Inc();
       reply->set_err(OK);
     } else {
+      m_metrics.requests[requestIndex(kind, kResultErrWrongLeader)]->Inc();
       reply->set_err(ErrWrongLeader);
     }
   }
@@ -383,10 +407,47 @@ void KvServer::Get(google::protobuf::RpcController *controller, const ::raftKVRp
   done->Run();
 }
 
+void KvServer::registerMetrics() {
+  static const char* kOpNames[kRequestOpCount] = {"get", "put", "append"};
+  static const char* kResultNames[kRequestResultCount] = {"ok", "err_no_key", "err_wrong_leader"};
+  for (int op = 0; op < kRequestOpCount; ++op) {
+    for (int result = 0; result < kRequestResultCount; ++result) {
+      m_metrics.requests[requestIndex(static_cast<RequestOp>(op), static_cast<RequestResult>(result))] =
+          kvmetrics::GetCounter("kv_requests_total", {{"op", kOpNames[op]}, {"result", kResultNames[result]}});
+    }
+  }
+  m_metrics.appliedPuts = kvmetrics::GetCounter("kv_applied_total", {{"op", "put"}});
+  m_metrics.appliedAppends = kvmetrics::GetCounter("kv_applied_total", {{"op", "append"}});
+  m_metrics.appliedNoop = kvmetrics::GetCounter("kv_applied_total", {{"op", "noop"}});
+  m_metrics.duplicates = kvmetrics::GetCounter("kv_duplicate_commands_total");
+  m_metrics.consensusSeconds = kvmetrics::GetLatencyHistogram("kv_consensus_seconds");
+  m_metrics.appliedIndex = kvmetrics::GetGauge("kv_applied_index");
+  m_metrics.keys = kvmetrics::GetGauge("kv_keys");
+  m_metrics.clients = kvmetrics::GetGauge("kv_clients");
+  m_metrics.waiters = kvmetrics::GetGauge("kv_waiting_writes");
+}
+
+void KvServer::refreshStateMetrics() {
+  std::lock_guard<std::mutex> lg(m_mtx);
+  m_metrics.appliedIndex->Set(m_lastAppliedIndex);
+  m_metrics.keys->Set(static_cast<int64_t>(m_skipList.size()));
+  m_metrics.clients->Set(static_cast<int64_t>(m_lastRequestId.size()));
+  m_metrics.waiters->Set(static_cast<int64_t>(waitApplyCh.size()));
+}
+
 KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, short port, int nodeNum)
     : m_skipList(kSkipListMaxLevel, 0.25) {
   m_me = me;
   m_maxRaftState = maxraftstate;
+
+  // 日志与指标。指标每行都带节点号；日志文件名里的 %d 也换成节点号（文件由环境变量 KVRAFT_LOG_FILE 指定，
+  // 不指定就写 stderr）。要赶在本进程其余的输出之前
+  kvmetrics::SetLabel("node", std::to_string(me));
+  kvlog::SetNodeId(me);
+  if (const char *logFile = ::getenv("KVRAFT_LOG_FILE"); logFile != nullptr && *logFile != '\0') {
+    kvlog::SetFile(logFile);
+  }
+  registerMetrics();
 
   applyChan = std::make_shared<LockQueue<ApplyMsg> >();
 
@@ -407,14 +468,15 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
 
   //开启rpc远程调用能力。等节点信息文件里出现全部节点的地址（含本节点自己的）再往下走，
   //此时所有节点都已在监听
-  std::cout << "raftServer node:" << m_me << " waiting for all " << nodeNum << " nodes to register" << std::endl;
+  KVLOG_INFO("kv server starting: me=%d waiting for all %d nodes to register their address", m_me, nodeNum);
   const std::vector<std::pair<std::string, short>> ipPortVt =
       WaitForClusterConfig(nodeInforFileName, nodeNum, kStartupWaitMs);
   if (m_me < 0 || m_me >= static_cast<int>(ipPortVt.size())) {
-    std::cout << "节点号 " << m_me << " 超出集群范围（节点信息文件里共 " << ipPortVt.size() << " 个节点）" << std::endl;
+    KVLOG_ERROR("kv server cannot start: node id %d is out of range (the node info file lists %d nodes)", m_me,
+                static_cast<int>(ipPortVt.size()));
     exit(EXIT_FAILURE);
   }
-  std::cout << "raftServer node:" << m_me << " all " << nodeNum << " nodes registered, start raft" << std::endl;
+  KVLOG_INFO("kv server: all %d nodes registered, starting raft", nodeNum);
 
   std::vector<std::shared_ptr<RaftRpcTransport> > servers;
   //为其他每个节点创建 RPC 客户端（下标 = 节点号，自己那一格留空）
@@ -446,8 +508,20 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
   // checkpoint 里的状态机快照（没有 checkpoint 时是一份空快照）
   ReadSnapShotToInstall(*persister->ReadSnapshot());
   if (m_lastSnapShotRaftLogIndex > 0) {
-    std::cout << "raftServer node:" << m_me << " 从快照恢复状态机：快照点 " << m_lastSnapShotRaftLogIndex << "，"
-              << m_skipList.size() << " 个 key" << std::endl;
+    KVLOG_INFO("kv state machine restored from the checkpoint: snapshot_index=%d keys=%d", m_lastSnapShotRaftLogIndex,
+               static_cast<int>(m_skipList.size()));
+  }
+  // 指标快照：给本进程发 SIGUSR1，或者按 KVRAFT_METRICS_INTERVAL（秒）定时，日志里就多一份全部指标的当前值。
+  // 快照在日志线程上生成：这里只是登记"怎么生成"，先把两个状态量表刷新成当前值再输出
+  kvlog::SetDumper([this]() {
+    m_raftNode->RefreshStateMetrics();
+    refreshStateMetrics();
+    return kvmetrics::Report();
+  });
+  if (!kvlog::InstallDumpSignal(SIGUSR1)) {
+    const int err = errno;
+    KVLOG_WARN("cannot watch SIGUSR1 for metrics snapshots (errno=%d); periodic snapshots (KVRAFT_METRICS_INTERVAL) still work",
+               err);
   }
   std::thread t2(&KvServer::ReadRaftApplyCommandLoop, this);  //马上向其他节点宣告自己就是leader
   t2.join();  //由於ReadRaftApplyCommandLoop一直不會結束，达到一直卡在这的目的

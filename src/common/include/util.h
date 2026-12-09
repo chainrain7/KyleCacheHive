@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 #include "config.h"
+#include "logger.h"
 #include "persist.pb.h"  // Op 的序列化
 
 template <class F>
@@ -37,7 +38,8 @@ class DeferClass {
 #undef DEFER
 #define DEFER _MAKE_DEFER_(__LINE__)
 
-void DPrintf(const char* format, ...);
+// 调试日志。Release 构建里整个不编进去；Debug 构建里走异步日志（级别 DEBUG，见 logger.h）
+#define DPrintf(...) KVLOG_DEBUG(__VA_ARGS__)
 
 void myAssert(bool condition, std::string message = "Assertion failed!");
 

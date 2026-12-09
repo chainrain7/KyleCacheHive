@@ -288,8 +288,28 @@ void Persister::ParseFsyncPolicy(FsyncMode* mode, int* intervalMs) {
 Persister::Persister(int me, const std::string& dir)
     : m_dir(dir), m_base("persist" + std::to_string(me)), m_checkpointFileName(m_base + ".txt") {
   ParseFsyncPolicy(&m_fsyncMode, &m_fsyncIntervalMs);
+  registerMetrics();  // 要在 Recover 之前：恢复时发现坏尾巴也要计数
   Recover();
   m_writer = std::thread(&Persister::WriterLoop, this);
+}
+
+void Persister::registerMetrics() {
+  using kvmetrics::GetCounter;
+  using kvmetrics::GetGauge;
+  using kvmetrics::GetHistogram;
+  using kvmetrics::GetLatencyHistogram;
+  // 单元测试会在同一个进程里建很多个 Persister，指标名不能带节点号（节点号是进程级标签 node）
+  m_metrics.records = GetCounter("persist_wal_records_total");
+  m_metrics.batches = GetCounter("persist_wal_batches_total");
+  m_metrics.fsyncs = GetCounter("persist_fsync_total");
+  m_metrics.checkpoints = GetCounter("persist_checkpoints_total");
+  m_metrics.tailsTruncated = GetCounter("persist_wal_tails_truncated_total");
+  m_metrics.fsyncSeconds = GetLatencyHistogram("persist_fsync_seconds");
+  m_metrics.checkpointSeconds = GetLatencyHistogram("persist_checkpoint_seconds");
+  m_metrics.waitDurableSeconds = GetLatencyHistogram("persist_wait_durable_seconds");
+  m_metrics.batchRecords = GetHistogram("persist_batch_records", {}, {1, 2, 4, 8, 16, 32, 64, 128, 256});
+  m_metrics.raftStateBytes = GetGauge("persist_raft_state_bytes");
+  m_metrics.durableSeq = GetGauge("persist_durable_seq");
 }
 
 Persister::~Persister() {
@@ -352,6 +372,7 @@ void Persister::Recover() {
     if (!ReplaySegment(raw, m_nextSeq, &m_restoredState, &lastSeq, &validBytes)) {
       // WAL 只追加：读不出来的那条一定是最后一个进程留下的半截记录（写到一半时进程被杀 / 机器掉电）。
       // 它表达的状态从没对外应答过，直接丢掉是安全的。把文件截到这里，新记录从这里接着写
+      m_metrics.tailsTruncated->Inc();
       std::fprintf(stderr, "[Persister] %s 的尾部有读不出来的记录（第 %llu 条起，%zu 字节），已截掉\n", walName.c_str(),
                     static_cast<unsigned long long>(lastSeq + 1), raw.size() - validBytes);
       if (::truncate(walName.c_str(), static_cast<off_t>(validBytes)) != 0) {
@@ -463,8 +484,13 @@ void Persister::SaveCheckpoint(const raftPersistProctoc::RaftState& state, std::
 }
 
 bool Persister::WaitDurable(uint64_t seq, int timeoutMs) {
+  const auto start = std::chrono::steady_clock::now();
   std::unique_lock<std::mutex> lk(m_mutex);
-  return m_durableCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this, seq]() { return m_durableSeq >= seq; });
+  const bool durable =
+      m_durableCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this, seq]() { return m_durableSeq >= seq; });
+  // 通常是"写线程正好在这段时间里刷出去"的等待，写出路径的延迟里它是大头
+  m_metrics.waitDurableSeconds->Observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+  return durable;
 }
 
 uint64_t Persister::LastDurableSeq() {
@@ -506,21 +532,30 @@ void Persister::WriterLoop() {
 
     uint64_t maxSeq = 0;
     bool checkpointed = false;
+    size_t recordsInBatch = 0;
     for (WriteRequest& request : batch) {
       if (request.kind == WriteRequest::kRecord) {
         if (!WriteRecord(request.record)) {
           Fatal(std::string("写 WAL 失败：") + std::strerror(errno));
         }
+        ++recordsInBatch;
         maxSeq = std::max(maxSeq, request.record.seq());
       } else {
+        const auto checkpointStart = std::chrono::steady_clock::now();
         if (!WriteCheckpoint(request)) {
           Fatal(std::string("写 checkpoint 失败：") + std::strerror(errno));
         }
+        kvmetrics::ObserveSince(m_metrics.checkpointSeconds, checkpointStart);
+        m_metrics.checkpoints->Inc();
         maxSeq = std::max(maxSeq, request.uptoSeq);
         checkpointed = true;
       }
     }
     batch.clear();
+    m_metrics.records->Add(recordsInBatch);
+    if (recordsInBatch > 0) {
+      m_metrics.batchRecords->Observe(static_cast<double>(recordsInBatch));
+    }
     {
       std::lock_guard<std::mutex> lg(m_mutex);
       m_writtenSeq = std::max(m_writtenSeq, maxSeq);
@@ -639,10 +674,16 @@ void Persister::SyncWAL() {
     seq = m_writtenSeq;
   }
   // never：数据已经交给内核的页缓存，进程崩溃不丢，直接当它落盘了
+  const auto fsyncStart = std::chrono::steady_clock::now();
   if (m_fsyncMode != FsyncMode::kNever && ::fsync(m_walFd) != 0) {
     Fatal(std::string("fsync WAL 失败：") + std::strerror(errno));
   }
   m_lastFsyncTime = std::chrono::steady_clock::now();
+  m_metrics.batches->Inc();
+  if (m_fsyncMode != FsyncMode::kNever) {
+    m_metrics.fsyncs->Inc();
+    m_metrics.fsyncSeconds->Observe(std::chrono::duration<double>(m_lastFsyncTime - fsyncStart).count());
+  }
   MarkDurable(seq);
 }
 
@@ -651,6 +692,9 @@ void Persister::MarkDurable(uint64_t seq) {
   if (seq > m_durableSeq) {
     m_durableSeq = seq;
     m_walBytes = m_walBytesWritten;
+    // 这两个值都归 m_mutex 保护，在这里顺手更新量表
+    m_metrics.raftStateBytes->Set(m_checkpointStateBytes + m_walBytes);
+    m_metrics.durableSeq->Set(static_cast<int64_t>(seq));
     m_durableCv.notify_all();
   }
 }
@@ -660,6 +704,7 @@ void Persister::MarkDurable(uint64_t seq) {
   // 只终止本节点，不删任何文件，现场留给人处理。
   // 用 _Exit 而不是 abort：这是环境/磁盘的问题，不是内存错误，不需要 core；
   // 退出码统一成 kFatalExitCode，外面（启动脚本、监管程序）好把它和断言失败、被信号杀死区分开
+  kvlog::Flush();  // 之前的日志还在后台线程的队列里：先写出去，这条出错原因才排在它们后面
   std::fprintf(stderr, "\n[Persister] %s\n[Persister] 进程终止（退出码 %d）\n", what.c_str(), kFatalExitCode);
   std::fflush(stderr);
   std::_Exit(kFatalExitCode);

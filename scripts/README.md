@@ -6,7 +6,7 @@
 
 ```bash
 mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ..   # 先编译出 bin/
-bash scripts/regress.sh            # 跑全部 t1~t12（2026-12-07 实测约 3.5 分钟；其中 t8 固定占 50 秒）
+bash scripts/regress.sh            # 跑全部 t1~t13（2026-12-09 实测 3 分 42 秒；其中 t8 固定占 50 秒）
 bash scripts/regress.sh t6 t4      # 只跑指定用例（拼错的用例名会直接报错退出）
 ```
 
@@ -26,6 +26,7 @@ bash scripts/regress.sh t6 t4      # 只跑指定用例（拼错的用例名会�
 | t10 | RPC 故障注入隔离旧 leader → 另两个节点选出新 leader 并提交新值 → 旧 leader 上的读写必须失败 → 愈合 → 杀新 leader → 旧 leader 当选 | `[PARTITION] phase1 PASS`、愈合后 `SAME(lastIdx)=True`、`[PARTITION] PASS (partkey = v2, expect v2)` |
 | t11 | 隔离一个 follower → 改写 5 个 key 并写到触发快照 → 愈合，让它靠安装快照追上 → 杀 leader 让它当选 → 读这 5 个 key | `[SNAP-INSTALL] PASS (5/5 keys 返回新值)`（快照安装是整体替换状态机，读不到隔离前的旧值） |
 | t12 | 持久化恢复：WAL 尾部写坏的三种情况各重启一次；删掉 checkpoint 再启动；`KVRAFT_FSYNC=interval=5` / `never` 下运行后 kill -9 重启 | 三个损坏轮次各 `SAME(lastIdx)=True` + `PASS (10/10)` + `截掉提示=1`；`raftCoreRun_procs=3` + `checkpoint_lost_refused=1`；两种落盘策略各 `PASS (10/10)` |
+| t13 | 可观测性：三个节点用 `KVRAFT_LOG_FILE` 各写自己的日志文件 → 给节点发 SIGUSR1 输出指标快照 → 写 10 个 key 之后再出一份（由 `obscheck.py` 核对） | 没发信号时 `snapshots_before_signal=0`；两份快照各 `[OBSERVE] PASS`：leader 身份只落在 `WAIT_READY` 认定的那个节点上，三个节点任期一致，写入后提交点都是 11（下标 1 是当选时的空命令）、应用了 10 个 put，leader 收到了 10 个 PutAppend；`fiber_debug_lines=0`（协程库的调试打印不再输出）；`PASS (10/10)` |
 
 说明：
 
@@ -72,6 +73,24 @@ python3 scripts/fsync_probe.py
 测两种落盘的耗时：只 fsync 文件（WAL 每次落盘走这种），以及 fsync 文件 + rename + fsync 目录（checkpoint 走这种）。
 **写路径的性能数字要连同 fsync 延迟一起看**：默认落盘策略下一次写要等 WAL 记录 fsync 之后才应答（leader 自己的一份和 follower 的一份并行），纯写延迟主要取决于一次 fsync 的耗时。脚本每次都会把 fsync 延迟打印出来。
 
+## obscheck.py —— 核对日志里的指标快照
+
+节点日志里一份指标快照长这样（每行带日志器的时间戳前缀，内容由 `kvmetrics::Report()` 生成，Prometheus 文本格式）：
+
+```
+[2026-12-09 16:19:02.766] [INFO ] [raft.cpp:1092] raft became leader: me=1 term=1 last_log_index=0 peers=3
+[2026-12-09 16:19:03.968] [INFO ] [metrics] raft_elections_won_total{node="1"} 1
+[2026-12-09 16:19:03.968] [INFO ] [metrics] kv_requests_total{node="1",op="put",result="ok"} 0
+```
+
+第一行是事件日志，后两行是指标快照里的行（内容来自 `kvmetrics::Report()`，Prometheus 文本格式）。
+
+```bash
+python3 scripts/obscheck.py --leader 1 --puts 10 --log 0=t13-node0.log --log 1=t13-node1.log --log 2=t13-node2.log
+```
+
+取出每个节点日志里的最后一份快照，核对它们自洽：leader 标志只在 leader 上是 1、任期和提交点三个节点一致、写入的 put 个数和提交点符合预期、leader 收到过写请求、没有 ERROR 级别的日志、没有丢过日志。输出一行各节点的摘要和 `[OBSERVE] PASS (n/n checks)`；有检查没通过时是 `[OBSERVE] FAIL (...)`、退出码 1（t13 用它判读）。平时想知道有哪些指标，直接看节点日志里的快照就行。
+
 ## 环境变量
 
 | 变量 | 含义 | 默认 |
@@ -79,3 +98,6 @@ python3 scripts/fsync_probe.py
 | `KVRAFT_FSYNC` | WAL 落盘策略：`always`（每批都 fsync）/ `interval[=N]`（负载高时最多每 N 毫秒 fsync 一次）/ `never`（只 write 不 fsync：进程崩溃不丢数据，机器掉电可能丢最后一段） | `always` |
 | `KVRAFT_RPC_WORKERS` | RPC 业务线程池的线程数。会阻塞的 handler（等共识的写、等落盘的追加日志、租约失效时的读确认）转到这个池里执行，不占网络线程 | 16 |
 | `KVRAFT_FAULT_FILE` | RPC 故障注入规则文件（测试用），不设置则不注入 | 无 |
+| `KVRAFT_LOG_LEVEL` | 日志的最低输出级别：`debug` / `info` / `warn` / `error`。`debug` 只在 `cmake -DKVRAFT_DEBUG=ON` 的构建里有输出（Release 构建不编 DEBUG 日志） | `info`（开了 `KVRAFT_DEBUG` 的构建是 `debug`） |
+| `KVRAFT_LOG_FILE` | 日志写到这个文件（追加），路径里的 `%d` 换成节点号，例如 `node%d.log`；不设置则写 stderr | stderr |
+| `KVRAFT_METRICS_INTERVAL` | 每隔多少秒往日志里写一份指标快照（设了之后先马上写一份）；不设置或不是正整数就不定期写。任何时候都可以给节点进程发 `SIGUSR1` 让它立刻写一份 | 不定期 |

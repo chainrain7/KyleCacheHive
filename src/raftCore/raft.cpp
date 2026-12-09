@@ -32,17 +32,12 @@ uint64_t Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raf
   }
   uint64_t waitSeq = 0;
   if (args->term() > m_currentTerm) {
-    // 三变 ,防止遗漏，无论什么时候都是三变
-    // DPrintf("[func-AppendEntries-rf{%v} ] 变成follower且更新term 因为Leader{%v}的term{%v}> rf{%v}.term{%v}\n", rf.me,
-    // args.LeaderId, args.Term, rf.me, rf.currentTerm)
-    m_status = Follower;
-    m_currentTerm = args->term();
-    m_votedFor = -1;  // 这里设置成-1有意义，如果突然宕机然后上线理论上是可以投票的
-    // 任期变了要落盘：重启之后还按旧任期投票的话，同一任期里就可能投出两张票
-    waitSeq = persistTermVote();
-    // 这里可不返回，应该改成让改节点尝试接收日志
-    // 如果是领导人和candidate突然转到Follower好像也不用其他操作
-    // 如果本来就是Follower，那么其term变化，相当于"不言自明"的换了追随的对象，因为原来的leader的term更小，是不会再接收其消息了
+    // 三变（身份、任期、投票对象）：防止遗漏，无论什么时候都是这样。
+    // 这里设置成 -1 有意义：如果突然宕机然后上线，理论上是可以投票的。
+    // 任期变了要落盘：重启之后还按旧任期投票的话，同一任期里就可能投出两张票。
+    // 不用返回：接着尝试接收日志。candidate 收到同一任期的 leader 的 AE 也要变成 follower（下面统一置 Follower）；
+    // 如果本来就是 follower，term 变了相当于"不言自明"地换了追随的对象，因为原来 leader 的 term 更小，不会再接收它的消息
+    waitSeq = becomeFollowerLocked(args->term(), kStepDownHigherTerm);
   }
   myAssert(args->term() == m_currentTerm, format("assert {args.Term == rf.currentTerm} fail"));
   // 如果发生网络分区，那么candidate可能会收到同一个term的leader的消息，要转变为Follower，为了和上面，因此直接写
@@ -113,7 +108,12 @@ uint64_t Raft::AppendEntries1(const raftRpcProctoc::AppendEntriesArgs* args, raf
       }
       waitSeq = persistLogAppend(args->prevlogindex() + matched + 1, conflict, changed);
       if (conflict) {
-        m_logs.resize(getSlicesIndexFromLogIndex(args->prevlogindex() + matched + 1));
+        const int firstChanged = args->prevlogindex() + matched + 1;  // 本地日志从这里起被丢掉
+        const int removed = getLastLogIndex() - firstChanged + 1;
+        m_metrics.logEntriesDiscarded->Add(static_cast<uint64_t>(removed));
+        KVLOG_INFO("raft log truncated after a conflict: me=%d leader=%d term=%d first_removed_index=%d removed=%d", m_me,
+                   args->leaderid(), m_currentTerm, firstChanged, removed);
+        m_logs.resize(getSlicesIndexFromLogIndex(firstChanged));
       }
       for (raftRpcProctoc::LogEntry& entry : changed) {
         m_logs.push_back(entry);
@@ -200,7 +200,8 @@ void Raft::applierTicker() {
     //使用匿名函数是因为传递管道的时候不用拿锁
     // todo:好像必须拿锁，因为不拿锁的话如果调用多次applyLog函数，可能会导致应用的顺序不一样
     if (!applyMsgs.empty()) {
-      DPrintf("[func- Raft::applierTicker()-raft{%d}] 向kvserver報告的applyMsgs長度爲：{%d}", m_me, applyMsgs.size());
+      DPrintf("[func- Raft::applierTicker()-raft{%d}] 向kvserver報告的applyMsgs長度爲：{%d}", m_me,
+              static_cast<int>(applyMsgs.size()));
     }
     for (auto& message : applyMsgs) {
       applyChan->Push(message);
@@ -238,14 +239,23 @@ void Raft::startElectionRound(bool isPreVote) {
   std::shared_ptr<int> votedNum = std::make_shared<int>(1);  // 使用 make_shared 函数初始化 !! 亮点
   //	重新设置定时器
   m_lastResetElectionTime = now();
+
+  int lastLogIndex = -1, lastLogTerm = -1;
+  getLastLogIndexAndTerm(&lastLogIndex, &lastLogTerm);  //获取最后一个log的term和下标
+  m_metrics.electionRounds[isPreVote ? kPreVoteRound : kVoteRound]->Inc();
+  if (isPreVote) {
+    KVLOG_INFO("raft prevote started: me=%d term=%d last_log_index=%d last_log_term=%d", m_me, m_currentTerm + 1, lastLogIndex,
+               lastLogTerm);
+  } else {
+    KVLOG_INFO("raft election started: me=%d term=%d last_log_index=%d last_log_term=%d", m_me, m_currentTerm, lastLogIndex,
+               lastLogTerm);
+  }
+
   //	发布RequestVote RPC
   for (int i = 0; i < m_peers.size(); i++) {
     if (i == m_me) {
       continue;
     }
-    int lastLogIndex = -1, lastLogTerm = -1;
-    getLastLogIndexAndTerm(&lastLogIndex, &lastLogTerm);  //获取最后一个log的term和下标
-
     std::shared_ptr<raftRpcProctoc::RequestVoteArgs> requestVoteArgs =
         std::make_shared<raftRpcProctoc::RequestVoteArgs>();
     requestVoteArgs->set_term(isPreVote ? m_currentTerm + 1 : m_currentTerm);  // 预投票用下一个任期试探（自己不增 term）
@@ -290,7 +300,7 @@ void Raft::doHeartBeat() {
     if (nowSt - m_becameLeaderTime >= std::chrono::milliseconds(CheckQuorumTimeoutMs) &&
         !quorumAckedWithin(std::chrono::milliseconds(CheckQuorumTimeoutMs), nowSt)) {
       DPrintf("[func-Raft::doHeartBeat()-Leader: {%d}] 连续 %d ms 没有得到多数派确认，退位", m_me, CheckQuorumTimeoutMs);
-      m_status = Follower;
+      becomeFollowerLocked(m_currentTerm, kStepDownLostQuorum);  // 任期不变；事件日志和指标在它里面
       m_lastResetElectionTime = now();  // 之后按普通的选举超时重新参选
     }
   }
@@ -317,30 +327,26 @@ void Raft::electionTimeOutTicker() {
     }
 
     if (std::chrono::duration<double, std::milli>(suitableSleepTime).count() > 1) {
-      if (Debug) {
-        std::cout << "\033[1;35m electionTimeOutTicker();函数设置睡眠时间为: "
-                  << std::chrono::duration_cast<std::chrono::milliseconds>(suitableSleepTime).count() << " 毫秒\033[0m"
-                  << std::endl;
-      }
-      // 获取当前时间点
-      auto start = std::chrono::steady_clock::now();
+      KVLOG_DEBUG("electionTimeOutTicker(): sleep for %d ms",
+                  static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(suitableSleepTime).count()));
+      const auto start = std::chrono::steady_clock::now();
 
       usleep(std::chrono::duration_cast<std::chrono::microseconds>(suitableSleepTime).count());
       // std::this_thread::sleep_for(suitableSleepTime);
 
-      // 获取函数运行结束后的时间点
-      auto end = std::chrono::steady_clock::now();
-
-      // 计算时间差并输出结果（单位为毫秒）
-      std::chrono::duration<double, std::milli> duration = end - start;
-
-      if (Debug) {
-        std::cout << "\033[1;35m electionTimeOutTicker();函数实际睡眠时间为: " << duration.count() << " 毫秒\033[0m"
-                  << std::endl;
-      }
+      // 计算实际睡了多久（单位为毫秒）
+      const std::chrono::duration<double, std::milli> duration = std::chrono::steady_clock::now() - start;
+      KVLOG_DEBUG("electionTimeOutTicker(): slept for %d ms", static_cast<int>(duration.count()));
     }
 
-    if (std::chrono::duration<double, std::milli>(m_lastResetElectionTime - wakeTime).count() > 0) {
+    // 睡醒之后看定时器在这期间有没有被重置。m_lastResetElectionTime 只在 m_mtx 里改，读也要持锁：
+    // 不持锁读是非原子对象上的数据竞争，可能读到改了一半的时间
+    bool resetWhileSleeping = false;
+    {
+      std::lock_guard<std::mutex> lock(m_mtx);
+      resetWhileSleeping = m_lastResetElectionTime > wakeTime;
+    }
+    if (resetWhileSleeping) {
       //说明睡眠的这段时间有重置定时器，那么就没有超时，再次睡眠
       continue;
     }
@@ -425,10 +431,7 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   }
   if (args->term() > m_currentTerm) {
     //后面两种情况都要接收日志
-    m_currentTerm = args->term();
-    m_votedFor = -1;
-    m_status = Follower;
-    persistTermVote();
+    becomeFollowerLocked(args->term(), kStepDownHigherTerm);
   }
   m_status = Follower;
   m_lastResetElectionTime = now();
@@ -474,10 +477,10 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
     std::thread t(&Raft::pushMsgToKvServer, this, msg);  // 创建新线程并执行b函数，并传递参数
     t.detach();
   }
-  //看下这里能不能再优化
-  //    DPrintf("[func-InstallSnapshot-rf{%v}] receive snapshot from {%v} ,LastSnapShotIncludeIndex ={%v} ", rf.me,
-  //    args.LeaderId, args.LastSnapShotIncludeIndex)
-  //持久化
+  m_metrics.snapshotInstalls->Inc();
+  KVLOG_INFO("raft snapshot installed: me=%d leader=%d snapshot_index=%d snapshot_term=%d entries_before=%d state_machine=%d",
+             m_me, args->leaderid(), args->lastsnapshotincludeindex(), args->lastsnapshotincludeterm(), lastLogIndex,
+             installToStateMachine ? 1 : 0);
   DPrintf("[func-InstallSnapshot-rf{%d}] 收到 leader{%d} 的快照 lastsnapshotincludeindex{%d} term{%d}", m_me,
           args->leaderid(), args->lastsnapshotincludeindex(), args->term());
   // 新的 checkpoint（快照边界 + 截断后的日志 + 这份状态机快照）交给写线程异步落盘。
@@ -508,35 +511,29 @@ void Raft::leaderHearBeatTicker() {
     }
 
     if (std::chrono::duration<double, std::milli>(suitableSleepTime).count() > 1) {
-      if (Debug) {
-        std::cout << atomicCount << "\033[1;35m leaderHearBeatTicker();函数设置睡眠时间为: "
-                  << std::chrono::duration_cast<std::chrono::milliseconds>(suitableSleepTime).count() << " 毫秒\033[0m"
-                  << std::endl;
-      }
-      // 获取当前时间点
-      auto start = std::chrono::steady_clock::now();
+      KVLOG_DEBUG("leaderHearBeatTicker(): sleep for %d ms",
+                  static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(suitableSleepTime).count()));
+      const auto start = std::chrono::steady_clock::now();
 
       usleep(std::chrono::duration_cast<std::chrono::microseconds>(suitableSleepTime).count());
       // std::this_thread::sleep_for(suitableSleepTime);
 
-      // 获取函数运行结束后的时间点
-      auto end = std::chrono::steady_clock::now();
-
-      // 计算时间差并输出结果（单位为毫秒）
-      std::chrono::duration<double, std::milli> duration = end - start;
-
-      if (Debug) {
-        std::cout << atomicCount << "\033[1;35m leaderHearBeatTicker();函数实际睡眠时间为: " << duration.count()
-                  << " 毫秒\033[0m" << std::endl;
-      }
+      const std::chrono::duration<double, std::milli> duration = std::chrono::steady_clock::now() - start;
+      KVLOG_DEBUG("leaderHearBeatTicker(): slept for %d ms", static_cast<int>(duration.count()));
       ++atomicCount;
     }
 
-    if (std::chrono::duration<double, std::milli>(m_lastResetHearBeatTime - wakeTime).count() > 0) {
+    // 睡醒之后看定时器在这期间有没有被重置（同 electionTimeOutTicker：m_lastResetHearBeatTime 的读也要持锁）
+    bool resetWhileSleeping = false;
+    {
+      std::lock_guard<std::mutex> lock(m_mtx);
+      resetWhileSleeping = m_lastResetHearBeatTime > wakeTime;
+    }
+    if (resetWhileSleeping) {
       //睡眠的这段时间有重置定时器，没有超时，再次睡眠
       continue;
     }
-    // DPrintf("[func-Raft::doHeartBeat()-Leader: {%d}] Leader的心跳定时器触发了\n", m_me);
+    // DPrintf("[func-Raft::doHeartBeat()-Leader: {%d}] Leader的心跳定时器触发了\n", rf.me);
     doHeartBeat();
   }
 }
@@ -563,10 +560,13 @@ void Raft::leaderSendSnapShot(int server) {
 
   raftRpcProctoc::InstallSnapshotResponse reply;
   const auto sendTime = nowSteady();  // follower 回包同样算它对本任期 leader 身份的确认，按发送时刻计
+  m_metrics.rpcSent[rpcMetricIndex(kRpcInstallSnapshot, server)]->Inc();
   lk.unlock();  // RPC 期间不持锁
   bool ok = m_peers[server]->InstallSnapshot(&args, &reply);
   lk.lock();
+  kvmetrics::ObserveSince(m_metrics.rpcSeconds[rpcMetricIndex(kRpcInstallSnapshot, server)], sendTime);
   if (!ok) {
+    m_metrics.rpcFailed[rpcMetricIndex(kRpcInstallSnapshot, server)]->Inc();
     DPrintf("[func-leaderSendSnapShot-rf{%d}] 向节点{%d}的快照 RPC 失败", m_me, server);
     return;  // 失败/超时：等下一次心跳重试
   }
@@ -576,16 +576,15 @@ void Raft::leaderSendSnapShot(int server) {
   //	无论什么时候都要判断term
   if (reply.term() > m_currentTerm) {
     //三变
-    m_currentTerm = reply.term();
-    m_votedFor = -1;
-    m_status = Follower;
-    persistTermVote();
+    becomeFollowerLocked(reply.term(), kStepDownHigherTerm);
     m_lastResetElectionTime = now();
     return;
   }
   recordLeaderAckLocked(server, m_currentTerm, sendTime);
   m_matchIndex[server] = args.lastsnapshotincludeindex();
   m_nextIndex[server] = m_matchIndex[server] + 1;
+  KVLOG_INFO("raft snapshot replicated: me=%d peer=%d snapshot_index=%d bytes=%d", m_me, server,
+             args.lastsnapshotincludeindex(), static_cast<int>(args.data().size()));
   DPrintf("[func-leaderSendSnapShot-rf{%d}] 节点{%d}快照安装成功 matchIndex{%d} nextIndex{%d} lastLogIndex{%d}", m_me,
           server, m_matchIndex[server], m_nextIndex[server], getLastLogIndex());
   leaderUpdateCommitIndex();  // matchIndex 变了，重新计算提交点
@@ -718,6 +717,85 @@ raftPersistProctoc::RaftState Raft::checkpointStateLocked() const {
 
 void Raft::persistCheckpoint(std::string snapshot) { m_persister->SaveCheckpoint(checkpointStateLocked(), std::move(snapshot)); }
 
+// ---- 状态转换（持 m_mtx 调用）----
+
+uint64_t Raft::becomeFollowerLocked(int newTerm, StepDownReason reason) {
+  // 退位之前是 leader 还是 candidate：m_status 改掉之后就看不出来，先记下
+  const char* was = m_status == Leader ? "leader" : m_status == Candidate ? "candidate" : "follower";
+  const int previousTerm = m_currentTerm;
+  const bool wasLeading = m_status != Follower;
+  uint64_t seq = 0;
+  if (newTerm > m_currentTerm) {
+    m_currentTerm = newTerm;
+    m_votedFor = -1;  // 新任期还没有投票：如果此刻宕机再上线，这一任期里是可以投票的
+    // 任期变了要落盘：重启之后还按旧任期投票的话，同一任期里就可能投出两张票
+    seq = persistTermVote();
+  }
+  m_status = Follower;
+  if (wasLeading) {
+    // leader 丢掉多数派、或者 leader / candidate 从别的节点那里看到更高的任期：在日志里留一笔
+    m_metrics.stepDowns[reason]->Inc();
+    KVLOG_INFO("raft step down: me=%d was=%s reason=%s term=%d new_term=%d", m_me, was,
+               reason == kStepDownHigherTerm ? "higher_term" : "lost_quorum", previousTerm, m_currentTerm);
+  }
+  return seq;
+}
+
+// ---- 指标 ----
+
+void Raft::registerMetrics() {
+  RaftMetrics& m = m_metrics;
+  m.electionRounds[kPreVoteRound] = kvmetrics::GetCounter("raft_election_rounds_total", {{"kind", "prevote"}});
+  m.electionRounds[kVoteRound] = kvmetrics::GetCounter("raft_election_rounds_total", {{"kind", "vote"}});
+  m.electionsWon = kvmetrics::GetCounter("raft_elections_won_total");
+  m.stepDowns[kStepDownHigherTerm] = kvmetrics::GetCounter("raft_step_down_total", {{"reason", "higher_term"}});
+  m.stepDowns[kStepDownLostQuorum] = kvmetrics::GetCounter("raft_step_down_total", {{"reason", "lost_quorum"}});
+  m.logEntriesDiscarded = kvmetrics::GetCounter("raft_log_entries_discarded_total");
+  m.snapshotInstalls = kvmetrics::GetCounter("raft_snapshot_installs_total");
+  m.snapshotsCreated = kvmetrics::GetCounter("raft_snapshots_created_total");
+  m.reads[kReadLease] = kvmetrics::GetCounter("raft_reads_total", {{"path", "lease"}});
+  m.reads[kReadReadIndex] = kvmetrics::GetCounter("raft_reads_total", {{"path", "readindex"}});
+  m.readIndexUnconfirmed = kvmetrics::GetCounter("raft_read_index_unconfirmed_total");
+  m.persistWaitTimeouts = kvmetrics::GetCounter("raft_persist_wait_timeouts_total");
+  m.term = kvmetrics::GetGauge("raft_term");
+  m.isLeader = kvmetrics::GetGauge("raft_is_leader");
+  m.commitIndex = kvmetrics::GetGauge("raft_commit_index");
+  m.lastApplied = kvmetrics::GetGauge("raft_last_applied");
+  m.lastLogIndex = kvmetrics::GetGauge("raft_log_last_index");
+  m.durableLogIndex = kvmetrics::GetGauge("raft_log_durable_index");
+  m.snapshotIndex = kvmetrics::GetGauge("raft_snapshot_index");
+
+  // 单元测试会在同一个进程里建很多个 Raft，指标名不能带节点号（节点号是进程级标签 node，由节点进程启动时设置）
+  static const char* kMethodNames[kRpcKindCount] = {"append_entries", "request_vote", "install_snapshot"};
+  const int peers = static_cast<int>(m_peers.size());
+  m.rpcSent.assign(peers * kRpcKindCount, nullptr);
+  m.rpcFailed.assign(peers * kRpcKindCount, nullptr);
+  m.rpcSeconds.assign(peers * kRpcKindCount, nullptr);
+  for (int kind = 0; kind < kRpcKindCount; ++kind) {
+    for (int peer = 0; peer < peers; ++peer) {
+      const kvmetrics::Labels labels = {{"method", kMethodNames[kind]}, {"peer", std::to_string(peer)}};
+      const int index = rpcMetricIndex(static_cast<RpcKind>(kind), peer);
+      m.rpcSent[index] = kvmetrics::GetCounter("raft_rpc_sent_total", labels);
+      m.rpcFailed[index] = kvmetrics::GetCounter("raft_rpc_failed_total", labels);
+      m.rpcSeconds[index] = kvmetrics::GetLatencyHistogram("raft_rpc_seconds", labels);
+    }
+  }
+}
+
+void Raft::RefreshStateMetrics() {
+  std::lock_guard<std::mutex> lg(m_mtx);
+  if (!m_initialized.load(std::memory_order_acquire)) {
+    return;  // init 之前成员还没有定义
+  }
+  m_metrics.term->Set(m_currentTerm);
+  m_metrics.isLeader->Set(m_status == Leader ? 1 : 0);
+  m_metrics.commitIndex->Set(m_commitIndex);
+  m_metrics.lastApplied->Set(m_lastApplied);
+  m_metrics.lastLogIndex->Set(getLastLogIndex());
+  m_metrics.durableLogIndex->Set(m_durableLogIndex);
+  m_metrics.snapshotIndex->Set(m_lastSnapshotIncludeIndex);
+}
+
 // 持久化写线程的回调（Persister::SetOnDurable）：WAL 里又有记录落盘了。
 // leader 统计提交点时自己的一票要等日志落盘才计入（m_durableLogIndex），所以每次落盘之后都重算一遍：
 // 客户端的写、leader 当选后追加的 no-op 都靠这里推进提交点，不依赖哪个 RPC handler 恰好来等
@@ -812,13 +890,8 @@ uint64_t Raft::RequestVote1(const raftRpcProctoc::RequestVoteArgs* args, raftRpc
     //        DPrintf("[	    func-RequestVote-rf(%v)		] : 变成follower且更新term
     //        因为candidate{%v}的term{%v}> rf{%v}.term{%v}\n ", rf.me, args.CandidateId, args.Term, rf.me,
     // rf.currentTerm)
-    m_status = Follower;
-    m_currentTerm = args->term();
-    m_votedFor = -1;
-    persistTermVote();  // 任期变了就落盘；票给不给是下面的事
-
-    //	重置定时器：收到leader的ae，开始选举，透出票
-    //这时候更新了term之后，votedFor也要置为-1
+    // 任期变了就落盘；票给不给是下面的事。更新了 term 之后 votedFor 也被清成 -1
+    becomeFollowerLocked(args->term(), kStepDownHigherTerm);
   }
   myAssert(args->term() == m_currentTerm,
            format("[func--rf{%d}] 前面校验过args.Term==rf.currentTerm，这里却不等", m_me));
@@ -960,12 +1033,16 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
   }
   auto start = now();
   DPrintf("[func-sendRequestVote rf{%d}] 向server{%d} 發送 RequestVote 開始，term{%d} lastLogIndex{%d}", m_me, server,
-          m_currentTerm, getLastLogIndex());
+          args->term(), args->lastlogindex());
+  const auto sendTime = nowSteady();
+  m_metrics.rpcSent[rpcMetricIndex(kRpcRequestVote, server)]->Inc();
   bool ok = m_peers[server]->RequestVote(args.get(), reply.get());
+  kvmetrics::ObserveSince(m_metrics.rpcSeconds[rpcMetricIndex(kRpcRequestVote, server)], sendTime);
   DPrintf("[func-sendRequestVote rf{%d}] 向server{%d} 發送 RequestVote 完畢，耗時:{%d} ms", m_me, server,
-          std::chrono::duration_cast<std::chrono::milliseconds>(now() - start).count());
+          static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now() - start).count()));
 
   if (!ok) {
+    m_metrics.rpcFailed[rpcMetricIndex(kRpcRequestVote, server)]->Inc();
     return ok;  //不知道为什么不加这个的话如果服务器宕机会出现问题的，通不过2B  todo
   }
   // for !ok {
@@ -978,10 +1055,7 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
   //对回应进行处理，要记得无论什么时候收到回复就要检查term
   std::lock_guard<std::mutex> lg(m_mtx);
   if (reply->term() > m_currentTerm) {
-    m_status = Follower;  //三变：身份，term，和投票
-    m_currentTerm = reply->term();
-    m_votedFor = -1;
-    persistTermVote();
+    becomeFollowerLocked(reply->term(), kStepDownHigherTerm);  //三变：身份，term，和投票
     return true;
   } else if (reply->term() < m_currentTerm) {
     return true;
@@ -1014,6 +1088,9 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
     //	第一次变成leader，初始化状态和nextIndex、matchIndex
     m_status = Leader;
     m_becameLeaderTime = nowSteady();
+    m_metrics.electionsWon->Inc();
+    KVLOG_INFO("raft became leader: me=%d term=%d last_log_index=%d peers=%d", m_me, m_currentTerm, getLastLogIndex(),
+               static_cast<int>(m_peers.size()));
 
     DPrintf("[func-sendRequestVote rf{%d}] elect success  ,current term:{%d} ,lastLogIndex:{%d}\n", m_me, m_currentTerm,
             getLastLogIndex());
@@ -1057,13 +1134,16 @@ bool Raft::sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProct
   DPrintf("[func-Raft::sendAppendEntries-raft{%d}] leader 向节点{%d}发送AE rpc開始 ， args->entries_size():{%d}", m_me,
           server, args->entries_size());
   const auto sendTime = nowSteady();  // leader 租约按 AE 的发送时刻计时
+  m_metrics.rpcSent[rpcMetricIndex(kRpcAppendEntries, server)]->Inc();
   bool ok = m_peers[server]->AppendEntries(args.get(), reply.get());
+  kvmetrics::ObserveSince(m_metrics.rpcSeconds[rpcMetricIndex(kRpcAppendEntries, server)], sendTime);
 
   std::lock_guard<std::mutex> lg1(m_mtx);
   // 任意 return 路径都要清在途标志并处理 pending 补发（DEFER 在 lg1 之后创建，持锁执行）
   DEFER { finishInflight(server, epoch); };
 
   if (!ok) {
+    m_metrics.rpcFailed[rpcMetricIndex(kRpcAppendEntries, server)]->Inc();
     DPrintf("[func-Raft::sendAppendEntries-raft{%d}] leader 向节点{%d}发送AE rpc失敗", m_me, server);
     return ok;
   }
@@ -1075,10 +1155,7 @@ bool Raft::sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProct
   //对reply进行处理
   // 对于rpc通信，无论什么时候都要检查term
   if (reply->term() > m_currentTerm) {
-    m_status = Follower;  //三变
-    m_currentTerm = reply->term();
-    m_votedFor = -1;
-    persistTermVote();
+    becomeFollowerLocked(reply->term(), kStepDownHigherTerm);  //三变
     return ok;
   } else if (reply->term() < m_currentTerm) {
     DPrintf("[func -sendAppendEntries  rf{%d}]  节点：{%d}的term{%d}<rf{%d}的term{%d}\n", m_me, server, reply->term(),
@@ -1142,6 +1219,10 @@ void Raft::AppendEntries(google::protobuf::RpcController* controller,
   // 改了日志的请求要等记录落盘才能回 success：leader 把 success 当成"这一票在它那儿已经落盘"来算提交点。
   // AppendEntries1 在需要等的时候已经把 handler 转到了业务线程池，这里阻塞等的不是网络线程
   if (waitSeq != 0 && !m_persister->WaitDurable(waitSeq, PersistWaitMs)) {
+    m_metrics.persistWaitTimeouts->Inc();
+    // 磁盘卡住的征兆：落盘比 RPC 超时还慢。这次按失败应答，leader 会重发
+    KVLOG_WARN("raft append entries: waiting for the WAL timed out, replying as a failure: me=%d record=%llu waited_ms=%d",
+               m_me, static_cast<unsigned long long>(waitSeq), PersistWaitMs);
     DPrintf("[func-Raft::AppendEntries-rf{%d}] WAL 记录 %llu 没有在 %d ms 内落盘，本次应答按失败处理", m_me,
             static_cast<unsigned long long>(waitSeq), PersistWaitMs);
     // 不能回 success。回成"连接异常"：leader 忽略这一条，下个心跳重发
@@ -1164,6 +1245,9 @@ void Raft::RequestVote(google::protobuf::RpcController* controller, const ::raft
   const uint64_t waitSeq = RequestVote1(request, response);
   // 票必须落盘之后才能给：没落盘就重启，本节点不记得投过他，同一任期里可能再投给别人
   if (waitSeq != 0 && !m_persister->WaitDurable(waitSeq, PersistWaitMs)) {
+    m_metrics.persistWaitTimeouts->Inc();
+    KVLOG_WARN("raft request vote: waiting for the WAL timed out, the vote is not granted: me=%d record=%llu waited_ms=%d",
+               m_me, static_cast<unsigned long long>(waitSeq), PersistWaitMs);
     DPrintf("[func-Raft::RequestVote-rf{%d}] 投票记录 %llu 没有在 %d ms 内落盘，这张票不给", m_me,
             static_cast<unsigned long long>(waitSeq), PersistWaitMs);
     response->set_votegranted(false);
@@ -1186,6 +1270,7 @@ bool Raft::LeaseReadIndex(int* readIndex) {
   if (m_peers.size() > 1 && !quorumAckedWithin(std::chrono::milliseconds(LeaderLeaseTimeoutMs), nowSteady())) {
     return false;
   }
+  m_metrics.reads[kReadLease]->Inc();
   *readIndex = m_commitIndex;
   return true;
 }
@@ -1221,6 +1306,7 @@ bool Raft::GetReadIndex(int* readIndex) {
   if (LeaseReadIndex(readIndex)) {
     return true;
   }
+  m_metrics.reads[kReadReadIndex]->Inc();
   // 租约无效（刚当选、follower 失联、自己被分区）时的兜底：向所有 follower 发一轮心跳，等多数派确认。
   // 最长阻塞 100ms，调用方要保证自己运行在业务线程池里（KvServer::Get 先调用了 DeferToWorkerPool）
   // 多数派确认上下文：acks 从 1 起步（算上自己）
@@ -1238,6 +1324,7 @@ bool Raft::GetReadIndex(int* readIndex) {
     std::lock_guard<std::mutex> lg(m_mtx);
     if (m_status != Leader) {
       *readIndex = -1;
+      m_metrics.readIndexUnconfirmed->Inc();
       return false;
     }
     term = m_currentTerm;
@@ -1279,10 +1366,7 @@ bool Raft::GetReadIndex(int* readIndex) {
         std::lock_guard<std::mutex> lg(m_mtx);
         if (reply->term() > m_currentTerm) {
           // 发现更高任期：立即退位，本轮确认作废
-          m_status = Follower;
-          m_currentTerm = reply->term();
-          m_votedFor = -1;
-          persistTermVote();
+          becomeFollowerLocked(reply->term(), kStepDownHigherTerm);
           return;
         }
         // 这一轮确认本身就是一次心跳：给租约记一笔，之后的读就能走租约快路径，不用再发确认轮
@@ -1307,12 +1391,15 @@ bool Raft::GetReadIndex(int* readIndex) {
 
   std::unique_lock<std::mutex> cl(ctx->m);
   bool signaled = ctx->cv.wait_for(cl, std::chrono::milliseconds(100), [&ctx] { return ctx->confirmed; });
+  cl.unlock();
   if (!signaled) {
+    m_metrics.readIndexUnconfirmed->Inc();
     return false;  // 100ms 内没拿到多数派确认（网络问题），让调用方重试
   }
   // 复核：等待确认期间身份/任期没有变化
   std::lock_guard<std::mutex> lg(m_mtx);
   if (m_status != Leader || m_currentTerm != term) {
+    m_metrics.readIndexUnconfirmed->Inc();
     return false;
   }
   *readIndex = commitIdx;
@@ -1326,7 +1413,7 @@ void Raft::Start(Op command, int* newLogIndex, int* newLogTerm, bool* isLeader) 
   //       m_mtx.unlock();
   //    });
   if (m_status != Leader) {
-    DPrintf("[func-Start-rf{%d}]  is not leader");
+    DPrintf("[func-Start-rf{%d}]  is not leader", m_me);
     *newLogIndex = -1;
     *newLogTerm = -1;
     *isLeader = false;
@@ -1393,6 +1480,7 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcTransport>> peers, int me, st
   m_peers = peers;
   m_persister = persister;
   m_me = me;
+  registerMetrics();  // 之后各处直接用 m_metrics 里的指针
   // Your initialization code here (2A, 2B, 2C).
   m_mtx.lock();
 
@@ -1448,6 +1536,9 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcTransport>> peers, int me, st
   // 恢复出来的日志都是落盘了的
   m_durableLogIndex = getLastLogIndex();
 
+  KVLOG_INFO("raft node started: me=%d term=%d last_log_index=%d last_log_term=%d snapshot_index=%d voted_for=%d peers=%d",
+             m_me, m_currentTerm, getLastLogIndex(), getLastLogTerm(), m_lastSnapshotIncludeIndex, m_votedFor,
+             static_cast<int>(m_peers.size()));
   DPrintf("[Init&ReInit] Sever %d, term %d, lastSnapshotIncludeIndex {%d} , lastSnapshotIncludeTerm {%d}", m_me,
           m_currentTerm, m_lastSnapshotIncludeIndex, m_lastSnapshotIncludeTerm);
 
@@ -1514,8 +1605,11 @@ void Raft::Snapshot(int index, std::string snapshot) {
   persistCheckpoint(std::move(snapshot));
 
   DPrintf("[SnapShot]Server %d snapshot snapshot index {%d}, term {%d}, loglen {%d}", m_me, index,
-          m_lastSnapshotIncludeTerm, m_logs.size());
+          m_lastSnapshotIncludeTerm, static_cast<int>(m_logs.size()));
   myAssert(m_logs.size() + m_lastSnapshotIncludeIndex == lastLogIndex,
            format("len(rf.logs){%d} + rf.lastSnapshotIncludeIndex{%d} != lastLogjInde{%d}", m_logs.size(),
                   m_lastSnapshotIncludeIndex, lastLogIndex));
+  m_metrics.snapshotsCreated->Inc();
+  KVLOG_INFO("raft snapshot created: me=%d snapshot_index=%d snapshot_term=%d remaining_entries=%d", m_me, index,
+             m_lastSnapshotIncludeTerm, static_cast<int>(m_logs.size()));
 }
