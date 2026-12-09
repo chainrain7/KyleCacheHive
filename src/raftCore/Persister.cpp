@@ -89,10 +89,9 @@ bool WriteAll(int fd, const char* data, size_t size) {
   return true;
 }
 
-// fsync 当前目录（各持久化文件都按相对路径建在这里）：新建文件、rename 之后目录项要落盘，
-// 否则机器掉电后文件可能不存在或者名字回退
-bool FsyncDir() {
-  int dirFd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+// fsync 持久化文件所在的目录：新建文件、rename 之后目录项要落盘，否则机器掉电后文件可能不存在或者名字回退
+bool FsyncDir(const std::string& dir) {
+  int dirFd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dirFd < 0) {
     return false;
   }
@@ -127,20 +126,35 @@ bool ReadWholeFile(const std::string& fileName, std::string* out) {
   return true;
 }
 
-// checkpoint 文件：magic "KVCP" + [4B 小端 RaftState 长度] + RaftState + 快照
+// checkpoint 文件：magic "KVCP" + [4B 小端 RaftState 长度] + RaftState + 快照 + [4B 小端 crc32]，
+// 最后的 crc32 覆盖它之前的全部字节。
+// 快照有多长没有记在文件里（就是"总长减去其余部分"），所以必须有校验和：文件被截短之后，RaftState 靠长度前缀
+// 照样读得出来，快照却静默地少了一截，节点会带着残缺的状态机照常启动。WAL 的每条记录都有 crc，checkpoint 也一样要
+// 解析不了时 *error 带回给人看的原因
 bool DecodeCheckpoint(const std::string& raw, raftPersistProctoc::RaftState* state, std::string* snapshot,
-                      int64_t* stateBytes) {
-  if (raw.size() < 8 || !std::equal(kCheckpointMagic, kCheckpointMagic + 4, raw.data())) {
+                      int64_t* stateBytes, std::string* error) {
+  constexpr size_t kHeaderBytes = 8;   // magic + RaftState 长度
+  constexpr size_t kTrailerBytes = 4;  // crc32
+  if (raw.size() < kHeaderBytes + kTrailerBytes || !std::equal(kCheckpointMagic, kCheckpointMagic + 4, raw.data())) {
+    *error = "内容无法识别（大小 " + std::to_string(raw.size()) + " 字节）";
+    return false;
+  }
+  const size_t bodyEnd = raw.size() - kTrailerBytes;
+  if (Crc32(raw.data(), bodyEnd) != GetLE32(raw.data() + bodyEnd)) {
+    *error = "校验和对不上（文件被截短或者改坏了）";
     return false;
   }
   const uint32_t len = GetLE32(raw.data() + 4);
-  if (len > raw.size() - 8) {
+  if (len > bodyEnd - kHeaderBytes) {
+    // 校验和是对的，长度却越界：只可能是写文件的代码有 bug
+    *error = "RaftState 的长度字段越界（" + std::to_string(len) + " > " + std::to_string(bodyEnd - kHeaderBytes) + "）";
     return false;
   }
-  if (!state->ParseFromArray(raw.data() + 8, static_cast<int>(len))) {
+  if (!state->ParseFromArray(raw.data() + kHeaderBytes, static_cast<int>(len))) {
+    *error = "RaftState 解析失败（" + std::to_string(len) + " 字节）";
     return false;
   }
-  snapshot->assign(raw, 8 + len, std::string::npos);
+  snapshot->assign(raw, kHeaderBytes + len, bodyEnd - kHeaderBytes - len);
   *stateBytes = len;
   return true;
 }
@@ -214,26 +228,30 @@ bool ReplaySegment(const std::string& raw, uint64_t firstSeq, raftPersistProctoc
   return off == raw.size();
 }
 
-// 列出 base.wal.* 里段号不是 segment 的文件名
-std::vector<std::string> ListOtherSegments(const std::string& base, uint64_t segment) {
+// 列出 dir 目录下 base.wal.* 里段号不是 segment 的文件名（不带目录）
+std::vector<std::string> ListOtherSegments(const std::string& dir, const std::string& base, uint64_t segment) {
   const std::string prefix = base + ".wal.";
   const std::string keep = prefix + std::to_string(segment);
   std::vector<std::string> names;
-  DIR* dir = ::opendir(".");
-  if (dir == nullptr) {
+  DIR* dirp = ::opendir(dir.empty() ? "." : dir.c_str());
+  if (dirp == nullptr) {
     return names;
   }
-  while (dirent* entry = ::readdir(dir)) {
+  while (dirent* entry = ::readdir(dirp)) {
     const std::string name = entry->d_name;
     if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0 && name != keep) {
       names.push_back(name);
     }
   }
-  ::closedir(dir);
+  ::closedir(dirp);
   return names;
 }
 
 }  // namespace
+
+std::string Persister::Path(const std::string& name) const { return m_dir.empty() ? name : m_dir + "/" + name; }
+
+std::string Persister::WalName(uint64_t segment) const { return Path(SegmentName(m_base, segment)); }
 
 void Persister::ParseFsyncPolicy(FsyncMode* mode, int* intervalMs) {
   *mode = FsyncMode::kAlways;
@@ -267,7 +285,8 @@ void Persister::ParseFsyncPolicy(FsyncMode* mode, int* intervalMs) {
                env);
 }
 
-Persister::Persister(int me) : m_base("persist" + std::to_string(me)), m_checkpointFileName(m_base + ".txt") {
+Persister::Persister(int me, const std::string& dir)
+    : m_dir(dir), m_base("persist" + std::to_string(me)), m_checkpointFileName(m_base + ".txt") {
   ParseFsyncPolicy(&m_fsyncMode, &m_fsyncIntervalMs);
   Recover();
   m_writer = std::thread(&Persister::WriterLoop, this);
@@ -292,18 +311,21 @@ Persister::~Persister() {
 void Persister::Recover() {
   // ---- checkpoint ----
   // 注意：不能清空已存在的持久化文件，节点重启后全靠它们恢复状态
+  const std::string checkpointPath = Path(m_checkpointFileName);
   std::string raw;
-  if (::access(m_checkpointFileName.c_str(), F_OK) == 0) {
+  if (::access(checkpointPath.c_str(), F_OK) == 0) {
     std::string snapshot;
     int64_t stateBytes = 0;
-    if (!ReadWholeFile(m_checkpointFileName, &raw)) {
-      Fatal("读 checkpoint 文件 " + m_checkpointFileName + " 失败：" + std::strerror(errno));
+    std::string error;
+    if (!ReadWholeFile(checkpointPath, &raw)) {
+      Fatal("读 checkpoint 文件 " + checkpointPath + " 失败：" + std::strerror(errno));
     }
-    if (!DecodeCheckpoint(raw, &m_restoredState, &snapshot, &stateBytes)) {
+    if (!DecodeCheckpoint(raw, &m_restoredState, &snapshot, &stateBytes, &error)) {
       // checkpoint 是原子写的（临时文件 + fsync + rename），正常不可能读到写了一半的内容；
-      // 读不懂多半是旧版本的文件格式或者文件被破坏，宁可拒绝启动也不能当成空状态接着跑（那等于丢掉全部数据）
-      Fatal("checkpoint 文件 " + m_checkpointFileName + " 的内容无法识别（大小 " + std::to_string(raw.size()) +
-            " 字节）。旧版本格式的持久化文件不能直接沿用，请在停掉节点后清掉再启动");
+      // 读不懂多半是文件被破坏或者旧版本的文件格式（旧格式没有校验和，也在这里被拦下），
+      // 宁可拒绝启动也不能当成空状态接着跑（那等于丢掉全部数据）
+      Fatal("checkpoint 文件 " + checkpointPath + " 的" + error +
+            "。旧版本格式的持久化文件不能直接沿用，请在停掉节点后清掉再启动");
     }
     m_checkpointStateBytes = stateBytes;
     m_snapshot = std::make_shared<const std::string>(std::move(snapshot));
@@ -319,7 +341,7 @@ void Persister::Recover() {
   }
 
   // ---- 回放当前 WAL 段 ----
-  const std::string walName = SegmentName(m_base, m_segment);
+  const std::string walName = WalName(m_segment);
   raw.clear();
   if (::access(walName.c_str(), F_OK) == 0 && !ReadWholeFile(walName, &raw)) {
     Fatal("读 WAL 文件 " + walName + " 失败：" + std::strerror(errno));
@@ -343,26 +365,26 @@ void Persister::Recover() {
 
   // ---- 清理 ----
   // checkpoint 的临时文件：上一个进程在做 checkpoint 时被杀留下的
-  ::unlink((m_checkpointFileName + ".tmp").c_str());
-  const std::vector<std::string> others = ListOtherSegments(m_base, m_segment);
+  ::unlink(Path(m_checkpointFileName + ".tmp").c_str());
+  const std::vector<std::string> others = ListOtherSegments(m_dir, m_base, m_segment);
   // checkpoint 不存在却留着别的 WAL 段：说明 checkpoint 文件丢了（它被删掉之前至少已经换过一段）。
   // 只回放第 0 段会丢掉后面的全部数据，拒绝启动
-  if (::access(m_checkpointFileName.c_str(), F_OK) != 0 && !others.empty()) {
-    Fatal("没有 checkpoint 文件 " + m_checkpointFileName + "，却存在 WAL 段 " + others.front() +
+  if (::access(checkpointPath.c_str(), F_OK) != 0 && !others.empty()) {
+    Fatal("没有 checkpoint 文件 " + checkpointPath + "，却存在 WAL 段 " + others.front() +
           "：checkpoint 文件可能丢了，只回放第 0 段会丢掉后面的全部数据，拒绝启动");
   }
   for (const std::string& name : others) {
     // 换段时旧段在新 checkpoint 落盘之后才删，进程恰好死在两者之间就会留下旧段。内容已全部在 checkpoint 里
-    ::unlink(name.c_str());
+    ::unlink(Path(name).c_str());
   }
 
   if (!OpenSegment(m_segment)) {
-    Fatal("打开 WAL 文件 " + SegmentName(m_base, m_segment) + " 失败：" + std::strerror(errno));
+    Fatal("打开 WAL 文件 " + WalName(m_segment) + " 失败：" + std::strerror(errno));
   }
 }
 
 bool Persister::OpenSegment(uint64_t segment) {
-  const std::string name = SegmentName(m_base, segment);
+  const std::string name = WalName(segment);
   int fd = ::open(name.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   if (fd < 0) {
     return false;
@@ -374,7 +396,7 @@ bool Persister::OpenSegment(uint64_t segment) {
     errno = saved;
     return false;
   }
-  if (!FsyncDir()) {
+  if (!FsyncDir(m_dir)) {
     const int saved = errno;
     ::close(fd);
     errno = saved;
@@ -556,15 +578,17 @@ bool Persister::WriteCheckpoint(const WriteRequest& request) {
     return false;
   }
   std::string file;
-  file.reserve(8 + body.size() + request.snapshot->size());
+  file.reserve(12 + body.size() + request.snapshot->size());
   file.append(kCheckpointMagic, 4);
   PutLE32(&file, static_cast<uint32_t>(body.size()));
   file += body;
   file += *request.snapshot;
+  PutLE32(&file, Crc32(file.data(), file.size()));
 
   // 原子落盘：写临时文件 -> fsync -> rename -> fsync 目录。
   // 崩溃时要么是旧 checkpoint、要么是完整的新 checkpoint；raftstate 和快照在同一个文件里，永远是配对的
-  const std::string tmpName = m_checkpointFileName + ".tmp";
+  const std::string tmpName = Path(m_checkpointFileName + ".tmp");
+  const std::string checkpointPath = Path(m_checkpointFileName);
   const int fd = ::open(tmpName.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd < 0) {
     return false;
@@ -574,7 +598,7 @@ bool Persister::WriteCheckpoint(const WriteRequest& request) {
   ::close(fd);
   errno = saved;
   if (ok) {
-    ok = ::rename(tmpName.c_str(), m_checkpointFileName.c_str()) == 0 && FsyncDir();
+    ok = ::rename(tmpName.c_str(), checkpointPath.c_str()) == 0 && FsyncDir(m_dir);
   }
 
   // 新 checkpoint 已经落盘：换到新的一段，之后再把旧段删掉（顺序不能反：新段建好之前删旧段，
@@ -586,7 +610,7 @@ bool Persister::WriteCheckpoint(const WriteRequest& request) {
     m_walBytesWritten = 0;
     ok = OpenSegment(m_segment + 1);
     if (ok) {
-      ::unlink(SegmentName(m_base, oldSegment).c_str());
+      ::unlink(WalName(oldSegment).c_str());
     }
   }
   if (!ok) {

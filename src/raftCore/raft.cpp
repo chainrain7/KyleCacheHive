@@ -1367,7 +1367,28 @@ void Raft::Start(Op command, int* newLogIndex, int* newLogTerm, bool* isLeader) 
 // tester or service expects Raft to send ApplyMsg messages.
 // Make() must return quickly, so it should start goroutines
 // for any long-running work.
-void Raft::init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::shared_ptr<Persister> persister,
+RaftStateView Raft::GetStateView() {
+  std::lock_guard<std::mutex> lg(m_mtx);
+  RaftStateView view;
+  if (!m_initialized.load(std::memory_order_acquire)) {
+    return view;  // init 之前成员还没有定义
+  }
+  view.term = m_currentTerm;
+  view.votedFor = m_votedFor;
+  view.isLeader = m_status == Leader;
+  view.commitIndex = m_commitIndex;
+  view.lastApplied = m_lastApplied;
+  view.durableLogIndex = m_durableLogIndex;
+  view.snapshotIndex = m_lastSnapshotIncludeIndex;
+  view.snapshotTerm = m_lastSnapshotIncludeTerm;
+  view.logTerms.reserve(m_logs.size());
+  for (const raftRpcProctoc::LogEntry& entry : m_logs) {
+    view.logTerms.push_back(entry.logterm());
+  }
+  return view;
+}
+
+void Raft::init(std::vector<std::shared_ptr<RaftRpcTransport>> peers, int me, std::shared_ptr<Persister> persister,
                 std::shared_ptr<LockQueue<ApplyMsg>> applyCh) {
   m_peers = peers;
   m_persister = persister;

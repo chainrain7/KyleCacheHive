@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "config.h"
+#include "util.h"  // reload_sorted 检查前置条件用的 myAssert / format
 
 // Class template to implement node
 template <typename K, typename V>
@@ -262,7 +263,13 @@ void SkipList<K, V>::clear() {
 
 template <typename K, typename V>
 void SkipList<K, V>::reload_sorted(const std::vector<std::pair<K, V>> &items) {
-  std::unique_lock<std::shared_mutex> lock(_mtx);
+    // 输入必须按 key 升序、没有重复：下面的装法是把每个节点直接接在当前各层的末尾，顺序不对的话表结构就乱了
+    //（查找会漏掉元素），而且之后不会有任何报错。状态机快照本来就是升序的，这里只防调用方传错
+    for (size_t i = 1; i < items.size(); ++i) {
+        myAssert(items[i - 1].first < items[i].first,
+                 format("[SkipList::reload_sorted] 第 %zu 个元素没有按 key 升序排列（或者和前一个重复）", i));
+    }
+    std::unique_lock<std::shared_mutex> lock(_mtx);
   clearLocked();
   // 元素按 key 升序到来，每个新节点都接在当前各层的末尾：update[i] 记着第 i 层目前的最后一个节点。
   // 不能逐条调 insert_element：那是从头查找，装 n 个元素要 n*n/2 步

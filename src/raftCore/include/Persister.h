@@ -19,8 +19,10 @@
 
 // Raft 状态的持久化层：checkpoint 文件 + 追加写的 WAL。
 //
-// 文件（都在进程工作目录，按节点号区分）：
-//   persist{me}.txt          checkpoint：magic "KVCP" + [4B 小端 RaftState 长度] + RaftState（protobuf）+ 状态机快照字节。
+// 文件（都在同一个目录，按节点号区分；节点用进程工作目录，构造函数可以指定别的目录）：
+//   persist{me}.txt          checkpoint：magic "KVCP" + [4B 小端 RaftState 长度] + RaftState（protobuf）+ 状态机快照字节
+//                            + [4B 小端 crc32，覆盖它之前的全部字节]。校验和用来发现文件被截短、改坏：
+//                            快照有多长没有记在文件里，没有校验和的话文件少了后面一截也读得"对"，状态机就静默地丢了数据
 //                            raftstate 和快照必须原子地成对更新，所以放同一个文件：分成两个文件分别 rename，
 //                            崩溃落在两次 rename 之间会出现"新 raftstate（日志已截断）+ 旧快照"的不一致对，
 //                            截掉的日志在两边都找不到，数据永久丢失
@@ -67,8 +69,13 @@ class Persister {
   // 把一个请求放进队列并分配序号，唤醒写线程
   uint64_t Enqueue(WriteRequest&& request);
 
+  const std::string m_dir;   // 持久化文件所在目录，空表示进程的当前目录
   const std::string m_base;  // "persist{me}"，各文件名由它拼出来
-  const std::string m_checkpointFileName;
+  const std::string m_checkpointFileName;  // 不带目录的文件名
+  // 带上目录的完整路径（name 是不带目录的文件名）
+  std::string Path(const std::string& name) const;
+  // 第 segment 段 WAL 的完整路径
+  std::string WalName(uint64_t segment) const;
 
   std::mutex m_mutex;                    // 保护本段以下的成员
   std::condition_variable m_cv;          // 写线程：等新请求，或者等 interval 模式的下一次 fsync 时间
@@ -87,8 +94,10 @@ class Persister {
   int m_fsyncIntervalMs = 10;
 
  public:
-  // 构造时读 checkpoint、回放 WAL，完成恢复
-  explicit Persister(int me);
+  // 构造时读 checkpoint、回放 WAL，完成恢复。
+  // dir 是持久化文件所在目录（按节点号在里面建 persist{me}.*），空串表示进程的当前目录（节点就这么用）；
+  // 目录必须已经存在。单元测试给每个用例一个独立的临时目录
+  explicit Persister(int me, const std::string& dir = std::string());
   ~Persister();
   Persister(const Persister&) = delete;
   Persister& operator=(const Persister&) = delete;
@@ -98,8 +107,11 @@ class Persister {
   // 最近一次 checkpoint 里的状态机快照（KvServer 启动时恢复状态机、leader 给落后节点发快照时用）
   std::shared_ptr<const std::string> ReadSnapshot();
 
-  // 持 raft 锁调用：日志从 firstIndex 起被改写。truncate=false 表示从 firstIndex 起追加 entries，之前的不动；
-  // truncate=true 表示删掉 firstIndex 及其之后的全部日志，再追加 entries（entries 可以是空的，即只截断）。
+  // 持 raft 锁调用：日志从 firstIndex 起被改写。
+  // truncate=false：接在末尾追加——firstIndex 必须等于最后一条日志的下标 + 1（entries 为空时什么都不做）。
+  //   插在日志中间的追加是不合法的：回放时它接不上日志末尾，从那条记录起都会被当成读不出来的
+  // truncate=true：删掉 firstIndex 及其之后的全部日志，再追加 entries。firstIndex 可以落在快照点之后的任何位置
+  //   （含紧接末尾的位置，也就是纯粹的追加）；entries 可以是空的，即只截断。
   // 返回记录序号
   uint64_t AppendLog(int firstIndex, bool truncate, const std::vector<raftRpcProctoc::LogEntry>& entries);
   // 持 raft 锁调用：(currentTerm, votedFor) 变了。返回记录序号

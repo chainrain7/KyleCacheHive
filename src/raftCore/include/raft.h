@@ -31,10 +31,25 @@ constexpr int Voted = 1;   //本轮已经投过票了
 constexpr int Expire = 2;  //投票（消息、竞选者）过期
 constexpr int Normal = 3;
 
+// Raft 状态的只读快照（Raft::GetStateView）。给诊断、指标和单元测试用：外界不持 raft 锁就能读到一份自洽的状态
+struct RaftStateView {
+  int term = 0;          // 当前任期
+  int votedFor = -1;     // 本任期的投票对象，没有投过为 -1
+  bool isLeader = false;
+  int commitIndex = 0;
+  int lastApplied = 0;   // 已经交给状态机的最后一条日志的下标
+  int durableLogIndex = 0;  // 本地已经落盘的最后一条日志的下标
+  int snapshotIndex = 0;    // 快照边界（快照里最后一条日志的下标）
+  int snapshotTerm = 0;
+  // 快照点之后每条日志的任期：logTerms[i] 是日志下标 snapshotIndex + i + 1 的任期
+  std::vector<int> logTerms;
+  int lastLogIndex() const { return snapshotIndex + static_cast<int>(logTerms.size()); }
+};
+
 class Raft : public raftRpcProctoc::raftRpc {
  private:
   std::mutex m_mtx;
-  std::vector<std::shared_ptr<RaftRpcUtil>> m_peers;
+  std::vector<std::shared_ptr<RaftRpcTransport>> m_peers;
   std::shared_ptr<Persister> m_persister;
   int m_me;
   int m_currentTerm;
@@ -201,8 +216,11 @@ class Raft : public raftRpcProctoc::raftRpc {
                    ::raftRpcProctoc::RequestVoteReply *response, ::google::protobuf::Closure *done) override;
 
  public:
-  void init(std::vector<std::shared_ptr<RaftRpcUtil>> peers, int me, std::shared_ptr<Persister> persister,
+  void init(std::vector<std::shared_ptr<RaftRpcTransport>> peers, int me, std::shared_ptr<Persister> persister,
             std::shared_ptr<LockQueue<ApplyMsg>> applyCh);
+
+  // 当前状态的只读快照（持锁读，不在热路径上用）。init 之前成员还没有定义，返回全零的空快照（isLeader = false）
+  RaftStateView GetStateView();
 
   /**
    * \brief 线性一致读 ReadIndex（raft thesis §6.4 / etcd）：

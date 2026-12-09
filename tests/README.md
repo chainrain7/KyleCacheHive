@@ -1,0 +1,101 @@
+# 单元测试
+
+KyleCacheHive 的单元测试（GoogleTest）。和 `scripts/regress.sh` 的集群回归是两回事：回归是起真实的 3 节点进程看端到端行为，这里是不起网络、在进程里直接测各个模块，全部跑完约 16 秒。
+
+## 怎么跑
+
+```bash
+# 依赖 GTest。系统里装了 libgtest-dev 的话直接配置；没装（或者没有 root）可以把 apt 的 deb 包解到任意目录，
+# 再用 CMAKE_PREFIX_PATH 指过去（办法见下）
+cmake -DKVRAFT_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH=<解包目录>/usr -S . -B build
+cmake --build build -j$(nproc)
+
+ctest --test-dir build -L unit --output-on-failure        # 全部单元测试
+build/tests/raft_test --gtest_filter='ClusterTest.*'      # 只跑一部分（gtest 的过滤语法）
+```
+
+测试程序在 `build/tests/`（不放进 `bin/`，回归脚本会把 `bin/` 整个拷到运行目录，那里只要集群用的程序）。CMake 选项 `KVRAFT_BUILD_TESTS` 默认关闭，普通构建不会去找 GTest。
+
+没有 root 时拿 GTest 的办法（Ubuntu 22.04，实测）：头文件、静态库和 CMake 配置文件都在 `libgtest-dev` 这一个包里，下载后解到任意目录就能用，不需要安装：
+
+```bash
+mkdir -p gtest/debs && cd gtest/debs
+apt-get download libgtest-dev          # 1.11.0-3：usr/include/gtest、usr/lib/x86_64-linux-gnu/libgtest.a、cmake/GTest/GTestConfig.cmake
+dpkg -x libgtest-dev_*.deb ../root
+# 然后 -DCMAKE_PREFIX_PATH=$PWD/../root/usr
+```
+
+## 测试程序
+
+| 程序 | 用例数 | 测什么 |
+|---|---|---|
+| `skiplist_test` | 12 | 跳表（状态机存储）：增删查、`for_each` 升序、`reload_sorted` 整体替换（2 万个 key 逐个查）、和 `std::map` 对比的随机操作、多线程读写；乱序输入被断言拦下 |
+| `persister_test` | 24 | checkpoint + WAL：落盘后才返回、重开恢复、截断回放、换段、快照随 checkpoint 保存、WAL 尾部在任意一个字节处断掉、中间一条记录损坏、残留的临时文件和旧段被清理、落盘回调、`KVRAFT_FSYNC` 的各种取值、随机操作对比参考模型；7 种必须拒绝启动的情况 |
+| `serialization_test` | 14 | raft 日志命令（Op）、RPC 分帧（`rpcframe`）、KV 状态机快照的编解码 |
+| `rprintfault_test` | 16 | RPC 故障注入：规则的合法/非法写法、规则表的匹配（方向、本机端口、对端端口、百分比、延迟区间、多条延迟规则取最长）、注释和坏行跳过、改了规则文件自动生效 |
+| `raft_test` | 28 | Raft：21 个确定性的 handler 用例、6 个真实定时器的 3 节点集群用例、1 个从持久化状态恢复 |
+
+共 94 个用例。
+
+**死亡测试**（断言失败或拒绝启动时进程以指定的退出码终止）放在单独的 suite 里（名字带 `DeathTest`），用 gtest 的 threadsafe 风格：子进程重新执行测试程序、只跑到那条语句，父进程里有没有别的线程都不影响。
+
+## `raft_test` 是怎么测 Raft 的
+
+被测对象是真正的 `Raft` 对象：各自的 `Persister`、apply 队列、定时器、applier 线程都在跑，只是节点之间的 RPC 不走网络——`tests/raft_test_harness.h` 里的 `LocalTransport` 把请求直接交给目标节点的 handler，也就是 RPC 框架收到包之后调用的同一个函数（请求先序列化再解析出一份副本，和线上的路径一致）。Raft 通过 `RaftRpcTransport` 接口向外发 RPC，生产环境用的是 `RaftRpcUtil`，测试换成进程内的实现；摘掉一个节点就能模拟分区。
+
+两类用例：
+
+- **确定性的**（`IsolatedNodeTest`，21 个）：三个节点互相断开，谁也选不上 leader。测试直接调用其中一个节点的 AppendEntries / RequestVote / InstallSnapshot，一步一步地检查状态。覆盖的是回归脚本里要靠真实故障才碰得到的边界：冲突截断、空心跳不能越过未确认的日志推进提交点、投票拒绝窗口、预投票、快照边界前后的日志匹配……最后一个用例对每个种子做 400 步随机操作（AppendEntries 消息，偶尔做一次快照），和一份按论文 Fig2 写的参考模型逐步对比。
+- **走真实定时器的**（`ClusterTest`，6 个）：三个节点互联，等选举发生。检查：恰好一个 leader 且健康集群不重新选举、命令在所有节点上应用、失去多数派的 leader 退位而其余节点选出新 leader、被分区的节点任期不膨胀、leader 能走租约读而 follower 不能、掉队的节点回来后补齐日志。
+
+和线上不一样的地方（读结论时要知道）：
+
+- 时间是真的：选举超时 300~500ms、心跳 25ms 都和线上一致，所以涉及选举的用例要等，机器很卡的时候会变慢
+- handler 在调用方的线程里执行，没有传输延迟，也不丢包、不重复、不乱序
+- 节点停不掉（Raft 的几个线程是无限循环），所以不模拟"杀掉节点再重启"；重启恢复只在 `Persister` 层测
+
+## 这些用例确实抓得住问题：变异测试
+
+"用例跑过了"不等于"用例能发现问题"。2026-12-09 做了一次变异测试：把之前修过的每个缺陷在一份单独的构建里逐个改回去，看对应用例会不会失败。**9 个变异全部被抓住**：
+
+| 改回去的修复 | 抓住它的用例 |
+|---|---|
+| follower 的提交点上界改回"本地日志末尾" | `EmptyHeartbeatDoesNotCommitWhatItDidNotConfirm`（提交点从 3 变成 4，残留条目被应用进状态机） |
+| 冲突截断改回"原地覆盖" | `ConflictingEntryTruncatesItAndEverythingAfterIt`（日志成 `{2, 1, 1}`，残留两条旧任期条目） |
+| 去掉投票拒绝窗口 | `NoVoteRightAfterHearingFromALeader` |
+| 选举不走预投票 | `PartitionedFollowerDoesNotInflateItsTerm` |
+| 去掉 CheckQuorum | `LeaderThatLosesQuorumStepsDownAndTheRestElectANewLeader` |
+| checkpoint 不带 crc32 | `TruncatedCheckpointRefusesToStart`、`CheckpointWithFlippedByteRefusesToStart`、`OldFormatCheckpointWithoutChecksumRefusesToStart` |
+| 安装快照改回"往现有跳表里补插" | `ReloadSortedReplacesPreviousContent` |
+| checkpoint 请求占一个记录序号 | `RecordsAfterCheckpointContinueInTheNewSegment`、`RandomOperationsSurviveReopen` |
+| 故障规则解析不再拒绝多余字段 | `RejectsMalformedRules` |
+
+## 消毒器
+
+CMake 选项 `KVRAFT_SANITIZE=address|thread`（默认留空 = 不开）。开了之后程序慢好几倍，单独用一个构建目录：
+
+```bash
+cmake -DKVRAFT_SANITIZE=address -DKVRAFT_BUILD_TESTS=ON -S . -B build-asan
+cmake --build build-asan -j$(nproc)
+ctest --test-dir build-asan -L unit --output-on-failure
+```
+
+- **AddressSanitizer：可用。** 2026-12-09 实测 5 个程序 94 个用例全过，没有内存错误，也没有泄漏（`raft_test` 除外：它的线程是故意不回收的，只对它关掉了 LeakSanitizer）。
+- **ThreadSanitizer：在这台机器的工具链上不可用**（gcc 11.4 + Ubuntu 22.04 的 libtsan + WSL2 内核 6.18）。三个原因都做过实验确认，不是代码问题：
+  1. 内核的 mmap 随机化范围变大了，旧 TSAN 一启动就报 `FATAL: ThreadSanitizer: unexpected memory mapping`。要关掉地址随机化才能跑：`setarch -R ./build-tsan/tests/xxx`
+  2. libstdc++ 的 `condition_variable::wait_for` / `wait_until` 在 glibc ≥ 2.32 上走 `pthread_cond_clockwait`，而这份 libtsan 里没有它的拦截器。结果凡是用了带超时的等待，TSAN 就跟丢了锁的状态，报出成片的 `double lock of a mutex` 和 `data race`。用一个只有"一把锁 + 条件变量 + 队列"的几十行程序对照过：等待用 `wait` 是 0 条报告，换成 `wait_for` 或 `wait_until` 各 23 条。Persister 和 Raft 都靠带超时的等待，所以它们的 TSAN 报告不能采信
+  3. fiber 库用 `makecontext` / `swapcontext` 切栈，TSAN 在切过去的那条线程上直接段错误（崩在它自己的 `__tsan::FuncEntry` 里），`raft_test` 一个用例都跑不了
+
+  不用条件变量的三个程序（`skiplist_test`、`serialization_test`、`rprintfault_test`）在 TSAN 下是干净的。要查 Raft / Persister 的数据竞争，需要换一个 TSAN 运行库更新的工具链（例如较新的 clang），这里没有验证过。
+
+## 没有覆盖到的
+
+- leader 统计提交点时"自己这一票要等日志落盘"、论文 Fig8（旧任期的日志靠当前任期间接提交）：需要控制写线程的时序，没有确定性的写法；只有集群回归覆盖
+- InstallSnapshot / 发快照的 leader 一侧：需要 leader 和落后节点两个角色配合，回归脚本的 t1~t3、t11 覆盖
+- KvServer：幂等去重、读请求等待状态机水位、什么时候触发快照，回归脚本的 t5、t11、t12 覆盖
+- RPC 框架本身（连接、收发、分帧的接收侧、handler 线程池）：t7（大值）和 t8（冒烟）覆盖；这里只测了分帧的编解码函数
+- fiber 库
+
+## 持续集成
+
+见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。**那是一份草稿，还没有在 GitHub 上实际运行过**，详见文件开头的说明。

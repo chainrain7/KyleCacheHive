@@ -24,16 +24,6 @@ constexpr int64_t kReloadCheckIntervalMs = 100;
 // 单条延迟规则允许的最大毫秒数（防止手滑写出一个把集群卡死的延迟）
 constexpr int kMaxDelayMs = 60000;
 
-struct Rule {
-  int localPort = 0;  // 0 表示 *（任何本机端口）
-  bool inbound = false;
-  bool drop = true;
-  int peerPort = 0;  // 0 表示 *
-  int percent = 0;   // drop：丢弃百分比
-  int minMs = 0;     // delay：延迟区间
-  int maxMs = 0;
-};
-
 struct Decision {
   bool drop = false;
   int delayMs = 0;
@@ -74,8 +64,10 @@ bool ParseInt(const std::string &token, int lo, int hi, int *out) {
   return true;
 }
 
+}  // namespace
+
 // 解析一行规则；格式不对返回 false，reason 带回原因
-bool ParseRule(const std::string &line, Rule *rule, std::string *reason) {
+bool ParseFaultRule(const std::string &line, FaultRule *rule, std::string *reason) {
   std::istringstream iss(line);
   std::string local, direction, action, peer;
   if (!(iss >> local >> direction >> action >> peer)) {
@@ -120,6 +112,8 @@ bool ParseRule(const std::string &line, Rule *rule, std::string *reason) {
   return false;
 }
 
+namespace {
+
 class FaultTable {
  public:
   static FaultTable &Instance() {
@@ -135,7 +129,7 @@ class FaultTable {
     std::shared_lock<std::shared_mutex> lock(m_rulesMtx);
     Decision decision;
     const int local = LocalPort();
-    for (const Rule &rule : m_rules) {
+    for (const FaultRule &rule : m_rules) {
       if (rule.inbound != inbound || (rule.localPort != 0 && rule.localPort != local) ||
           (rule.peerPort != 0 && rule.peerPort != peerPort)) {
         continue;
@@ -196,7 +190,7 @@ class FaultTable {
         return;
       }
     }
-    std::vector<Rule> rules;
+    std::vector<FaultRule> rules;
     int skipped = 0;
     std::istringstream lines(content);
     std::string line;
@@ -208,9 +202,9 @@ class FaultTable {
       if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
         continue;
       }
-      Rule rule;
+      FaultRule rule;
       std::string reason;
-      if (ParseRule(line, &rule, &reason)) {
+      if (ParseFaultRule(line, &rule, &reason)) {
         rules.push_back(rule);
       } else {
         ++skipped;
@@ -236,7 +230,7 @@ class FaultTable {
   // 规则表读多写少：每次 RPC 判定读一次，规则文件变化时才写。
   // m_rulesContent / m_loadedOnce 也归这把锁保护
   std::shared_mutex m_rulesMtx;
-  std::vector<Rule> m_rules;
+  std::vector<FaultRule> m_rules;
   std::string m_rulesContent;
   bool m_loadedOnce = false;
   std::mutex m_reloadMtx;

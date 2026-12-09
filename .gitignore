@@ -1,6 +1,8 @@
 # 构建目录与产物
 build/
 build-debug/
+build-asan/
+build-tsan/
 cmake-build-debug/
 .idea/
 bin/

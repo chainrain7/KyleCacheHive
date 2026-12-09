@@ -416,7 +416,7 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
   }
   std::cout << "raftServer node:" << m_me << " all " << nodeNum << " nodes registered, start raft" << std::endl;
 
-  std::vector<std::shared_ptr<RaftRpcUtil> > servers;
+  std::vector<std::shared_ptr<RaftRpcTransport> > servers;
   //为其他每个节点创建 RPC 客户端（下标 = 节点号，自己那一格留空）
   for (int i = 0; i < static_cast<int>(ipPortVt.size()); ++i) {
     if (i == m_me) {

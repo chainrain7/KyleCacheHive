@@ -1,0 +1,103 @@
+# KyleCacheHive 的持续集成。
+#
+# 注意：这是一份照着本地验证过的命令写的草稿，还没有在 GitHub 上实际运行过（写于 2026-12-09）。
+# - "构建""单元测试""集群回归"这几个步骤里执行的命令（cmake、ctest -L unit、scripts/regress.sh）
+#   和本地（WSL2 Ubuntu 22.04）上验证过的完全一样。
+# - 没有验证过的是前面装依赖的步骤：apt 装包、从源码编译安装 muduo，在 GitHub 的运行机上是否顺利。
+#   第一次启用时请盯着跑一遍，有问题按报错调整。
+# - 回归用例依赖真实的选举超时（300~500ms）。共享的运行机比本地慢，涉及时间的用例可能变慢；
+#   如果只是偶发失败，先在本地复现再判断是代码问题还是环境问题。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    name: 构建 + 单元测试
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装依赖（muduo 不在 apt 里，下一步从源码装）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libboost-all-dev protobuf-compiler libprotobuf-dev libgtest-dev
+
+      - name: 编译安装 muduo
+        run: |
+          git clone --depth 1 https://github.com/chenshuo/muduo.git
+          cmake -DCMAKE_BUILD_TYPE=Release -S muduo -B muduo/build
+          cmake --build muduo/build -j"$(nproc)"
+          sudo cmake --install muduo/build
+
+      - name: 配置并构建（带上单元测试）
+        run: |
+          cmake -DKVRAFT_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -S . -B build
+          cmake --build build -j"$(nproc)"
+
+      - name: 单元测试
+        run: ctest --test-dir build -L unit --output-on-failure
+
+  unit-tests-asan:
+    name: 单元测试（AddressSanitizer）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libboost-all-dev protobuf-compiler libprotobuf-dev libgtest-dev
+
+      - name: 编译安装 muduo
+        run: |
+          git clone --depth 1 https://github.com/chenshuo/muduo.git
+          cmake -DCMAKE_BUILD_TYPE=Release -S muduo -B muduo/build
+          cmake --build muduo/build -j"$(nproc)"
+          sudo cmake --install muduo/build
+
+      # 只开 KVRAFT_SANITIZE=address。ThreadSanitizer 没有做成 job：gcc 11 自带的 TSAN 运行库
+      # 不认识 pthread_cond_clockwait，对带超时的条件变量等待会成片误报，fiber 库的栈切换还会让它崩溃
+      #（原因和实验见 tests/README.md 的"消毒器"一节）
+      - name: 配置并构建（AddressSanitizer + 单元测试）
+        run: |
+          cmake -DKVRAFT_SANITIZE=address -DKVRAFT_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo -S . -B build
+          cmake --build build -j"$(nproc)"
+
+      - name: 单元测试
+        run: ctest --test-dir build -L unit --output-on-failure
+
+  regression:
+    name: 集群回归（12 个用例，本地约 4 分钟）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libboost-all-dev protobuf-compiler libprotobuf-dev
+
+      - name: 编译安装 muduo
+        run: |
+          git clone --depth 1 https://github.com/chenshuo/muduo.git
+          cmake -DCMAKE_BUILD_TYPE=Release -S muduo -B muduo/build
+          cmake --build muduo/build -j"$(nproc)"
+          sudo cmake --install muduo/build
+
+      - name: 构建
+        run: |
+          cmake -DCMAKE_BUILD_TYPE=Release -S . -B build
+          cmake --build build -j"$(nproc)"
+
+      # regress.sh 自己把 bin/ 拷到 ~/kvcachehive-regress 再跑，出现失败标记时以非零退出码结束
+      - name: 集群回归
+        run: bash scripts/regress.sh

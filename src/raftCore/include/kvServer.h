@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 #include "kvServerRPC.pb.h"
-#include "persist.pb.h"
+#include "kvSnapshot.h"
 #include "raft.h"
 #include "skipList.h"
 
@@ -96,21 +96,14 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   void Get(google::protobuf::RpcController *controller, const ::raftKVRpcProctoc::GetArgs *request,
            ::raftKVRpcProctoc::GetReply *response, ::google::protobuf::Closure *done) override;
 
-  /////////////////状态机快照（protobuf：raftPersistProctoc::KvSnapshot，定义见 persist.proto）///////////////
+  /////////////////状态机快照（编解码见 kvSnapshot.h，格式是 persist.proto 的 KvSnapshot）///////////////
  private:
   // 快照字节 = 全部 kv（按 key 升序）+ 各客户端最后处理到的 request_id（去重表）。
   // 调用方持有 m_mtx（去重表由它保护）
   std::string getSnapshotData() {
-    raftPersistProctoc::KvSnapshot snapshot;
-    m_skipList.for_each([&snapshot](const std::string &key, const std::string &value) {
-      auto *entry = snapshot.add_entries();
-      entry->set_key(key);
-      entry->set_value(value);
-    });
-    for (const auto &item : m_lastRequestId) {
-      (*snapshot.mutable_last_request_id())[item.first] = item.second;
-    }
-    return snapshot.SerializeAsString();
+    std::vector<std::pair<std::string, std::string>> kv;
+    m_skipList.for_each([&kv](const std::string &key, const std::string &value) { kv.emplace_back(key, value); });
+    return kvSnapshot::Encode(kv, m_lastRequestId);
   }
 
   // 用快照整体替换当前状态机。调用方持有 m_mtx
@@ -118,18 +111,9 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
   // 不覆盖：落后很多、拿到 InstallSnapshot 的节点，本地那些旧值会原样留下来（它之后追平日志也不会再改这些 key），
   // 等它当上 leader，读出来的就是旧值
   void parseFromString(const std::string &str) {
-    raftPersistProctoc::KvSnapshot snapshot;
-    myAssert(snapshot.ParseFromString(str), "[func-KvServer::parseFromString] 状态机快照解析失败");
-    std::vector<std::pair<std::string, std::string>> kv;
-    kv.reserve(snapshot.entries_size());
-    for (const auto &entry : snapshot.entries()) {
-      kv.emplace_back(entry.key(), entry.value());
-    }
-    m_skipList.reload_sorted(kv);  // 快照里的 kv 按 key 升序保存
-    m_lastRequestId.clear();
-    for (const auto &item : snapshot.last_request_id()) {
-      m_lastRequestId[item.first] = item.second;
-    }
+    const kvSnapshot::Decoded decoded = kvSnapshot::Decode(str);
+    m_skipList.reload_sorted(decoded.kv);  // 快照里的 kv 按 key 升序保存
+    m_lastRequestId = decoded.lastRequestId;
   }
 };
 

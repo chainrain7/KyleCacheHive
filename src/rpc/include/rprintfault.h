@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 // RPC 故障注入（测试用）：按规则文件对指定节点之间的 RPC 请求做丢弃 / 延迟，用来模拟网络分区、丢包和延迟。
 //
@@ -18,6 +19,21 @@
 // out 规则在发送方生效，in 规则在接收方生效；对端的端口取自请求头里的 caller_port（in 规则）或连接目标端口（out 规则）。
 // 文件改动后自动生效：判定时按修改时间惰性检查，最多每 100ms 检查一次。规则解析失败的行会被跳过并打印提示。
 namespace rpcfault {
+
+// 一条规则解析之后的内容。端口为 0 表示 *（任意端口）
+struct FaultRule {
+  int localPort = 0;  // 0 表示 *（任何本机端口）
+  bool inbound = false;
+  bool drop = true;
+  int peerPort = 0;  // 0 表示 *
+  int percent = 0;   // drop：丢弃百分比
+  int minMs = 0;     // delay：延迟区间
+  int maxMs = 0;
+};
+
+// 解析一行规则（格式见文件开头，行里的 # 注释要先去掉）。格式不对返回 false，reason 带回原因。
+// 规则表加载规则文件时用它，单元测试也直接测它
+bool ParseFaultRule(const std::string &line, FaultRule *rule, std::string *reason);
 
 // 登记本进程的 RPC 监听端口（RpcProvider::Run 调用）
 void SetLocalPort(int port);

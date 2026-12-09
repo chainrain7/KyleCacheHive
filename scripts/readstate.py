@@ -3,6 +3,7 @@
 """解析 KyleCacheHive 节点的持久化文件，报告 raft 状态。格式见 src/raftCore/include/Persister.h：
 
   persist{me}.txt         checkpoint：magic "KVCP" + [4B 小端 RaftState 长度] + RaftState（protobuf）+ 状态机快照
+                          + [4B 小端 crc32（前面全部字节的校验和）]
   persist{me}.wal.{seg}   当前 WAL 段：一串 [4B 大端 body 长度][4B 大端 body 的 crc32][WalRecord（protobuf）]
 
 节点的状态 = checkpoint 里的 RaftState + 回放当前 WAL 段（段号取自 checkpoint 的 wal_segment，没有 checkpoint 就是 0 段）。
@@ -150,11 +151,14 @@ def parse(path):
     except FileNotFoundError:
         cp = None  # 还没做过快照：没有 checkpoint，全部状态在第 0 段 WAL 里
     if cp is not None:
-        if len(cp) < 8 or cp[:4] != CHECKPOINT_MAGIC:
+        if len(cp) < 12 or cp[:4] != CHECKPOINT_MAGIC:
             # 旧版本的文件不是这个格式，节点启动时也会拒绝（Persister::Recover）
             raise ValueError("%s 不是 KVCP 格式的 checkpoint（%d 字节）" % (path, len(cp)))
+        body_end = len(cp) - 4  # 最后 4 字节是前面全部内容的 crc32
+        if zlib.crc32(cp[:body_end]) != struct.unpack("<I", cp[body_end:])[0]:
+            raise ValueError("%s 的 checkpoint 校验和对不上（文件被截短或改坏了；节点也会拒绝启动）" % path)
         n = struct.unpack("<I", cp[4:8])[0]
-        if n > len(cp) - 8:
+        if n > body_end - 8:
             raise ValueError("%s 的 RaftState 长度 %d 超过文件大小 %d" % (path, n, len(cp)))
         fields = decode(cp[8:8 + n])
         state["term"] = as_int32(first_int(fields, RS_TERM))
@@ -164,7 +168,7 @@ def parse(path):
         state["nlogs"] = len(fields.get(RS_LOGS, []))
         segment = first_int(fields, RS_SEGMENT)
         next_seq = first_int(fields, RS_LAST_SEQ) + 1
-        file_size, raftstate, snapshot = len(cp), n, len(cp) - 8 - n
+        file_size, raftstate, snapshot = len(cp), n, body_end - 8 - n
     try:
         with open("%s.wal.%d" % (base, segment), "rb") as f:
             wal = f.read()
