@@ -34,7 +34,7 @@ kvraft_add_test(raft_test raft_test_harness.cpp)
 # raft_test 故意不回收它们（进程退出时由内核收走）。只对这个测试程序关掉 LeakSanitizer，其余的内存检查照常
 set_tests_properties(raft_test PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
 
-# 集群回归（scripts/regress.sh，12 个用例，约 4 分钟）默认不登记成 CTest 测试：
+# 集群回归（scripts/regress.sh，14 个用例，约 4 分钟）默认不登记成 CTest 测试：
 # 它和单元测试不是一个量级的东西，而且要独占机器（共用运行目录，还会 pkill 同名进程）。
 # 需要一条命令跑全部的时候打开：cmake -DKVRAFT_CTEST_REGRESS=ON ..
 option(KVRAFT_CTEST_REGRESS "Also register scripts/regress.sh (about 4 minutes) as a CTest test" OFF)
