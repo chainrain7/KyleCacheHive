@@ -167,6 +167,13 @@ bool ApplyRecord(const raftPersistProctoc::WalRecord& record, raftPersistProctoc
       state->set_current_term(record.term());
       state->set_voted_for(record.voted_for());
       return true;
+    case raftPersistProctoc::WalRecord::VOTERS:
+      // 整份替换成员表
+      state->clear_voters();
+      for (int voter : record.voters()) {
+        state->add_voters(voter);
+      }
+      return true;
     case raftPersistProctoc::WalRecord::APPEND:
       if (record.entries_size() == 0) {
         return true;
@@ -349,6 +356,8 @@ void Persister::Recover() {
     }
     m_checkpointStateBytes = stateBytes;
     m_snapshot = std::make_shared<const std::string>(std::move(snapshot));
+    // 必须在回放 WAL 之前取：回放会把后面的 VOTERS 记录也应用到 m_restoredState 上，那份成员表比这份快照新
+    m_snapshotVoters.assign(m_restoredState.voters().begin(), m_restoredState.voters().end());
     m_segment = m_restoredState.wal_segment();
     m_nextSeq = m_restoredState.last_wal_seq() + 1;
   } else {
@@ -469,6 +478,18 @@ uint64_t Persister::SaveTermVote(int currentTerm, int votedFor) {
   return Enqueue(std::move(request));
 }
 
+uint64_t Persister::SaveVoters(const std::vector<int>& voters) {
+  raftPersistProctoc::WalRecord record;
+  record.set_type(raftPersistProctoc::WalRecord::VOTERS);
+  for (int voter : voters) {
+    record.add_voters(voter);
+  }
+  WriteRequest request;
+  request.kind = WriteRequest::kRecord;
+  request.record = std::move(record);
+  return Enqueue(std::move(request));
+}
+
 void Persister::SaveCheckpoint(const raftPersistProctoc::RaftState& state, std::string snapshot) {
   WriteRequest request;
   request.kind = WriteRequest::kCheckpoint;
@@ -479,6 +500,7 @@ void Persister::SaveCheckpoint(const raftPersistProctoc::RaftState& state, std::
   {
     std::lock_guard<std::mutex> lg(m_mutex);
     m_snapshot = request.snapshot;
+    m_snapshotVoters.assign(request.checkpointState.voters().begin(), request.checkpointState.voters().end());
   }
   Enqueue(std::move(request));
 }
@@ -503,8 +525,11 @@ int64_t Persister::RaftStateBytes() {
   return m_checkpointStateBytes + m_walBytes;
 }
 
-std::shared_ptr<const std::string> Persister::ReadSnapshot() {
+std::shared_ptr<const std::string> Persister::ReadSnapshot(std::vector<int>* voters) {
   std::lock_guard<std::mutex> lg(m_mutex);
+  if (voters != nullptr) {
+    *voters = m_snapshotVoters;
+  }
   return m_snapshot;
 }
 

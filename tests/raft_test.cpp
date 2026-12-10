@@ -379,6 +379,29 @@ TEST_F(IsolatedNodeTest, InstallSnapshotDropsLogBeforeTheBoundary) {
   EXPECT_EQ(*cluster_->persisters[0]->ReadSnapshot(), "SNAPSHOT");
 }
 
+TEST_F(IsolatedNodeTest, SnapshotBringsTheVoterListOfItsPoint) {
+  InstallSnapshotRequest install = MakeInstall(5, 1, /*lastIndex=*/3, /*lastTerm=*/5, "SNAPSHOT");
+  install.add_voters(1);
+  install.add_voters(2);
+  // 快照点之前的日志（包括里面的成员变更）不再逐条应用：成员表换成 leader 随快照带来的那一份
+  EXPECT_EQ(Install(install).term(), 5);
+  EXPECT_EQ(node().Voters(), (std::vector<int>{1, 2}));
+  // 它跟着这份快照存了起来：以后自己当 leader、给别人发这份快照时带的就是它
+  std::vector<int> snapshotVoters;
+  cluster_->persisters[0]->ReadSnapshot(&snapshotVoters);
+  EXPECT_EQ(snapshotVoters, (std::vector<int>{1, 2}));
+  // 只有成员拉得到票：候选人是成员表之外的节点号就不投（先过启动时的投票拒绝窗口，不然被拒是因为那个窗口，
+  // 测不出这条规则）
+  SleepPastStartupVoteWindow();
+  const RequestVoteReply outsider = Vote(MakeVote(6, /*candidate=*/0, 3, 5));
+  EXPECT_FALSE(outsider.votegranted());
+  EXPECT_EQ(outsider.term(), 5);
+  // 自己不是成员，照样投给成员：别的节点可能还没应用这条变更、还按旧成员表来拉票
+  const RequestVoteReply member = Vote(MakeVote(6, /*candidate=*/1, 3, 5));
+  EXPECT_TRUE(member.votegranted());
+  EXPECT_EQ(member.term(), 6);
+}
+
 TEST_F(IsolatedNodeTest, OutdatedSnapshotIsIgnored) {
   kvmetrics::Counter* installs = kvmetrics::GetCounter("raft_snapshot_installs_total");
   const uint64_t installsBefore = installs->Value();
@@ -555,7 +578,7 @@ class ClusterTest : public ::testing::Test {
  protected:
   void SetUp() override {
     dir_ = rafttest::KeepTempDir("raft-cluster");
-    cluster_ = &rafttest::StartCluster(3, dir_->path(), /*connected=*/true);
+    cluster_ = &rafttest::StartCluster(3, dir_->path(), /*connected=*/true, voters_);
   }
 
   // 用例结束后把节点都从网络上摘掉：它们还在后台跑（心跳、选举），摘掉之后不再互相通信
@@ -601,6 +624,7 @@ class ClusterTest : public ::testing::Test {
   std::unique_ptr<rafttest::TempDir> dir_;
   rafttest::Cluster* cluster_ = nullptr;
   int leader_ = -1;
+  std::vector<int> voters_;  // 初始成员表，空 = 全部节点都是成员
 };
 
 TEST_F(ClusterTest, ElectsExactlyOneLeaderWhoStaysInOffice) {
@@ -739,6 +763,147 @@ TEST_F(ClusterTest, CommandsCommittedWhileAReplicaWasAwayAreCopiedWhenItReturns)
   EXPECT_EQ(node(away).GetStateView().logTerms, node(leader_).GetStateView().logTerms);
 }
 
+// ======================= 成员变更 =======================
+
+// 在 leader 上提出一次成员变更，返回那条日志的下标；被拒绝返回 -1，原因带回 why / retryable
+int ProposeConfig(Raft& leader, const std::string& operation, int server, std::string* why, bool* retryable) {
+  Op change;
+  change.Operation = operation;
+  change.Key = std::to_string(server);
+  int index = -1;
+  int entryTerm = -1;
+  if (!leader.ProposeConfigChange(change, &index, &entryTerm, why, retryable)) {
+    return -1;
+  }
+  return index;
+}
+
+// 三个节点，节点 2 以非成员身份启动（同 KVRAFT_LEARNERS=2）
+class LearnerClusterTest : public ClusterTest {
+ protected:
+  void SetUp() override {
+    voters_ = {0, 1};
+    ClusterTest::SetUp();
+  }
+};
+
+TEST_F(LearnerClusterTest, LearnerNeitherVotesNorRunsUntilItIsAdded) {
+  ASSERT_TRUE(ElectLeader());
+  ASSERT_NE(leader_, 2) << "非成员不能当选";
+  for (int i = 0; i < cluster_->size(); ++i) {
+    EXPECT_EQ(node(i).Voters(), (std::vector<int>{0, 1})) << "节点 " << i;
+  }
+  // leader 给非成员也复制日志：节点 2 一样把这条命令应用了
+  const int index = Commit("k1", "v1", 1);
+  ASSERT_GE(index, 2);
+  ApplyMsg msg;
+  ASSERT_TRUE(rafttest::WaitForApplied(*cluster_, 2, index, &msg, 5000));
+
+  // 把 leader 摘掉，网络上只剩成员 1 号（相对的另一个）和那个非成员。非成员的票不算数，剩下的那个成员凑不出
+  // {0,1} 的多数派：1.5 秒里它发起好几轮选举，谁也选不上，任期也不涨（预投票拿不到多数派）
+  cluster_->SetConnected(leader_, false);
+  const int rest = 1 - leader_;
+  const int termBefore = term(rest);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  EXPECT_FALSE(node(rest).IsLeader());
+  EXPECT_EQ(term(rest), termBefore);
+  EXPECT_FALSE(node(2).IsLeader());
+
+  // leader 回来之后把节点 2 加进成员表。要加的节点得先追平日志，刚当选的那条 no-op 还在路上时会被拒绝
+  //（可以重试的那种），所以等到它被接受
+  cluster_->SetConnected(leader_, true);
+  const int newLeader = rafttest::WaitForLeader(*cluster_, 10000);
+  ASSERT_GE(newLeader, 0);
+  std::string why;
+  bool retryable = false;
+  int changeIndex = -1;
+  ASSERT_TRUE(rafttest::WaitFor([&]() {
+    changeIndex = ProposeConfig(node(newLeader), kOpAddServer, 2, &why, &retryable);
+    return changeIndex >= 0;
+  }, 5000))
+      << why;
+  for (int i = 0; i < cluster_->size(); ++i) {
+    ASSERT_TRUE(rafttest::WaitForApplied(*cluster_, i, changeIndex, &msg, 5000)) << "节点 " << i;
+    EXPECT_EQ(node(i).Voters(), (std::vector<int>{0, 1, 2})) << "节点 " << i;
+  }
+
+  // 现在它是成员了：再摘掉 leader，剩下的两个节点凑得出 {0,1,2} 的多数派，选得出新 leader
+  cluster_->SetConnected(newLeader, false);
+  EXPECT_GE(rafttest::WaitForLeader(*cluster_, 10000, Others(newLeader)), 0);
+}
+
+TEST_F(ClusterTest, RemovedServerLeavesTheConfigAndTheLastVoterStillElectsItself) {
+  ASSERT_TRUE(ElectLeader());
+  const int oldLeader = leader_;
+  const std::vector<int> others = Others(oldLeader);
+  std::string why;
+  bool retryable = false;
+  ApplyMsg msg;
+
+  // leader 把自己摘出成员表：三个节点都应用了它，成员表都变成剩下那两个
+  const int first = ProposeConfig(node(oldLeader), kOpRemoveServer, oldLeader, &why, &retryable);
+  ASSERT_GE(first, 1) << why;
+  for (int i = 0; i < cluster_->size(); ++i) {
+    ASSERT_TRUE(rafttest::WaitForApplied(*cluster_, i, first, &msg, 5000)) << "节点 " << i;
+    EXPECT_EQ(node(i).Voters(), others) << "节点 " << i;
+  }
+  // 被摘掉的 leader 退位，剩下的两个节点选出新 leader
+  EXPECT_TRUE(rafttest::WaitFor([&]() { return !node(oldLeader).IsLeader(); }, 3000));
+  const int newLeader = rafttest::WaitForLeader(*cluster_, 10000, others);
+  ASSERT_GE(newLeader, 0);
+  EXPECT_FALSE(node(oldLeader).IsLeader());
+  // 旧 leader 还在收日志（leader 给非成员也复制），只是没有投票权
+  leader_ = newLeader;
+  const int index = Commit("k1", "v1", 1);
+  ASSERT_GE(index, first + 1);
+  ASSERT_TRUE(rafttest::WaitForApplied(*cluster_, oldLeader, index, &msg, 5000));
+
+  // 再把新 leader 摘掉：成员表里只剩一个节点，它自己就是多数派，要能当选并照常提交
+  const int last = others.front() == newLeader ? others.back() : others.front();
+  const int second = ProposeConfig(node(newLeader), kOpRemoveServer, newLeader, &why, &retryable);
+  ASSERT_GE(second, 1) << why;
+  for (int i = 0; i < cluster_->size(); ++i) {
+    ASSERT_TRUE(rafttest::WaitForApplied(*cluster_, i, second, &msg, 5000)) << "节点 " << i;
+    EXPECT_EQ(node(i).Voters(), (std::vector<int>{last})) << "节点 " << i;
+  }
+  EXPECT_EQ(rafttest::WaitForLeader(*cluster_, 10000, {last}), last);
+  leader_ = last;
+  const int alone = Commit("k2", "v2", 2);
+  ASSERT_GE(alone, second + 1);
+  ASSERT_TRUE(rafttest::WaitForApplied(*cluster_, last, alone, &msg, 5000));
+
+  // 最后一个成员不能再摘，不存在的节点号也不能加：都是重试也没用的
+  EXPECT_EQ(ProposeConfig(node(last), kOpRemoveServer, last, &why, &retryable), -1);
+  EXPECT_FALSE(retryable);
+  EXPECT_FALSE(why.empty());
+  EXPECT_EQ(ProposeConfig(node(last), kOpAddServer, 7, &why, &retryable), -1);
+  EXPECT_FALSE(retryable);
+  EXPECT_FALSE(why.empty());
+  // 不是 leader 的节点提不出来，是可以重试的那种（换了 leader 再试）
+  for (int i : Others(last)) {
+    EXPECT_EQ(ProposeConfig(node(i), kOpAddServer, i, &why, &retryable), -1) << "节点 " << i;
+    EXPECT_TRUE(retryable) << "节点 " << i;
+  }
+}
+
+TEST_F(ClusterTest, ASecondConfigChangeWaitsUntilTheFirstIsCommitted) {
+  ASSERT_TRUE(ElectLeader());
+  // 把 leader 的两个 follower 都摘掉：它提出的变更提交不了
+  for (int i : Others(leader_)) {
+    cluster_->SetConnected(i, false);
+  }
+  std::string why;
+  bool retryable = false;
+  const std::vector<int> others = Others(leader_);
+  ASSERT_GE(ProposeConfig(node(leader_), kOpRemoveServer, others.front(), &why, &retryable), 1) << why;
+  // 上一个还没提交：第二个变更被拒绝，是"过一会儿再试"的那种；普通写请求不受影响
+  EXPECT_EQ(ProposeConfig(node(leader_), kOpRemoveServer, others.back(), &why, &retryable), -1);
+  EXPECT_TRUE(retryable);
+  EXPECT_FALSE(why.empty());
+  EXPECT_EQ(node(leader_).Voters(), (std::vector<int>{0, 1, 2}));  // 没提交就不生效
+  EXPECT_GE(Commit("k1", "v1", 1), 2);
+}
+
 // ======================= 从持久化状态恢复 =======================
 
 TEST(RaftInitTest, RestoresStateLeftByThePreviousInstance) {
@@ -759,6 +924,22 @@ TEST(RaftInitTest, RestoresStateLeftByThePreviousInstance) {
   EXPECT_EQ(state.snapshotIndex, 0);
   EXPECT_EQ(state.durableLogIndex, 3);
   EXPECT_EQ(cluster.persisters[0]->ReadSnapshot()->size(), 0u);
+}
+
+TEST(RaftInitTest, RestoresTheVoterListLeftByThePreviousInstance) {
+  const std::unique_ptr<rafttest::TempDir> dir = rafttest::KeepTempDir("raft-restore-voters");
+  {
+    // 只给节点 2 留下一份成员表（没有它自己）
+    Persister persister(2, dir->path());
+    persister.SaveVoters({0, 1});
+    ASSERT_TRUE(persister.WaitDurable(persister.SaveTermVote(3, -1), 5000));
+  }
+
+  // 三个节点从同一个目录启动：节点 2 按恢复出来的成员表算，另外两个没有成员表，就是全部节点
+  rafttest::Cluster& cluster = rafttest::StartCluster(3, dir->path(), /*connected=*/false);
+  EXPECT_EQ(cluster.rafts[2]->Voters(), (std::vector<int>{0, 1}));
+  EXPECT_EQ(cluster.rafts[2]->GetStateView().voters, (std::vector<int>{0, 1}));
+  EXPECT_EQ(cluster.rafts[0]->Voters(), (std::vector<int>{0, 1, 2}));
 }
 
 }  // namespace

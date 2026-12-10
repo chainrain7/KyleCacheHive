@@ -48,7 +48,8 @@ class LocalTransport : public RaftRpcTransport {
 
 class Cluster {
  public:
-  Cluster(int nodes, const std::string& dir, bool connected);
+  // voters：初始成员表（空 = 全部节点）。只对持久化状态里还没有成员表的节点起作用，同 Raft::init
+  Cluster(int nodes, const std::string& dir, bool connected, const std::vector<int>& voters = {});
 
   int size() const { return static_cast<int>(connected_.size()); }
   // 把一个节点接上 / 摘掉：摘掉之后它发出的请求到不了别人，别人发的也到不了它
@@ -74,9 +75,9 @@ class Cluster {
 };
 
 // 起一个 n 节点的集群，目录是 dir（必须是已经存在的空目录）。connected=false 时所有节点一开始就是互相断开的，
-// 谁也选不上 leader，适合由测试直接调用某个节点的 handler。
+// 谁也选不上 leader，适合由测试直接调用某个节点的 handler。voters 是初始成员表（空 = 全部节点都是成员）
 // 返回的引用指向的对象故意不回收：Raft 对象的线程是无限循环，析构它会让进程在退出时崩掉
-Cluster& StartCluster(int n, const std::string& dir, bool connected);
+Cluster& StartCluster(int n, const std::string& dir, bool connected, const std::vector<int>& voters = {});
 
 // nodes（默认全部）里此刻认为自己是 leader 的节点号，按升序
 std::vector<int> Leaders(const Cluster& cluster, const std::vector<int>& nodes = {});

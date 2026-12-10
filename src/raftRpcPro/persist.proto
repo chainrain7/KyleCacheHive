@@ -14,6 +14,7 @@ message RaftState {
   repeated raftRpcProctoc.LogEntry logs = 5;  // 快照点之后的日志，下标连续
   uint64 wal_segment = 6;                      // 这个 checkpoint 之后的 WAL 写在哪一段（每做一次 checkpoint 换一段）
   uint64 last_wal_seq = 7;                     // 做这个 checkpoint 时已经分配出去的最大记录序号
+  repeated int32 voters = 8;                   // 成员（有投票权的节点号，升序）。做这个 checkpoint 时已经生效的成员表
 }
 
 // WAL 里的一条记录。线上格式：[4B 大端 body 长度][4B 大端 body 的 crc32][body = WalRecord]
@@ -22,6 +23,7 @@ message WalRecord {
     APPEND = 0;           // 从 first_index 起追加 entries，first_index 之前的日志不动
     TRUNCATE_APPEND = 1;  // 删掉 first_index 及其之后的全部日志，再追加 entries（entries 可以是空的，即只截断）
     TERM_VOTE = 2;        // (current_term, voted_for) 更新
+    VOTERS = 3;           // 成员变更生效：voters 是变更之后的成员表（整份替换）
   }
   Type type = 1;
   uint64 seq = 2;  // 记录序号，单调递增；恢复时按它判断记录是否连续
@@ -29,11 +31,14 @@ message WalRecord {
   repeated raftRpcProctoc.LogEntry entries = 4;
   int32 term = 5;
   int32 voted_for = 6;
+  repeated int32 voters = 7;
 }
 
-// KV 层写进 raft 日志的命令（LogEntry.command 的内容）
+// 客户端写进 raft 日志的命令（LogEntry.command 的内容）
 message Op {
-  string operation = 1;  // "Put" / "Append"；空串是 leader 当选时追加的 no-op
+  // "Put" / "Append"；空串是 leader 当选时追加的 no-op；
+  // "AddServer" / "RemoveServer" 是成员变更，key 是节点号：由 raft 层在提交的时候生效，不进 KV 状态机
+  string operation = 1;
   string key = 2;
   string value = 3;
   string client_id = 4;

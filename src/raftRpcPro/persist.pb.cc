@@ -147,6 +147,7 @@ const ::PROTOBUF_NAMESPACE_ID::uint32 TableStruct_persist_2eproto::offsets[] PRO
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::RaftState, logs_),
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::RaftState, wal_segment_),
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::RaftState, last_wal_seq_),
+  PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::RaftState, voters_),
   ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::WalRecord, _internal_metadata_),
   ~0u,  // no _extensions_
@@ -158,6 +159,7 @@ const ::PROTOBUF_NAMESPACE_ID::uint32 TableStruct_persist_2eproto::offsets[] PRO
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::WalRecord, entries_),
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::WalRecord, term_),
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::WalRecord, voted_for_),
+  PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::WalRecord, voters_),
   ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::raftPersistProctoc::Op, _internal_metadata_),
   ~0u,  // no _extensions_
@@ -194,11 +196,11 @@ const ::PROTOBUF_NAMESPACE_ID::uint32 TableStruct_persist_2eproto::offsets[] PRO
 };
 static const ::PROTOBUF_NAMESPACE_ID::internal::MigrationSchema schemas[] PROTOBUF_SECTION_VARIABLE(protodesc_cold) = {
   { 0, -1, sizeof(::raftPersistProctoc::RaftState)},
-  { 12, -1, sizeof(::raftPersistProctoc::WalRecord)},
-  { 23, -1, sizeof(::raftPersistProctoc::Op)},
-  { 33, -1, sizeof(::raftPersistProctoc::KvSnapshot_Entry)},
-  { 40, 47, sizeof(::raftPersistProctoc::KvSnapshot_LastRequestIdEntry_DoNotUse)},
-  { 49, -1, sizeof(::raftPersistProctoc::KvSnapshot)},
+  { 13, -1, sizeof(::raftPersistProctoc::WalRecord)},
+  { 25, -1, sizeof(::raftPersistProctoc::Op)},
+  { 35, -1, sizeof(::raftPersistProctoc::KvSnapshot_Entry)},
+  { 42, 49, sizeof(::raftPersistProctoc::KvSnapshot_LastRequestIdEntry_DoNotUse)},
+  { 51, -1, sizeof(::raftPersistProctoc::KvSnapshot)},
 };
 
 static ::PROTOBUF_NAMESPACE_ID::Message const * const file_default_instances[] = {
@@ -212,26 +214,27 @@ static ::PROTOBUF_NAMESPACE_ID::Message const * const file_default_instances[] =
 
 const char descriptor_table_protodef_persist_2eproto[] PROTOBUF_SECTION_VARIABLE(protodesc_cold) =
   "\n\rpersist.proto\022\022raftPersistProctoc\032\rraf"
-  "tRPC.proto\"\320\001\n\tRaftState\022\024\n\014current_term"
+  "tRPC.proto\"\340\001\n\tRaftState\022\024\n\014current_term"
   "\030\001 \001(\005\022\021\n\tvoted_for\030\002 \001(\005\022#\n\033last_snapsh"
   "ot_include_index\030\003 \001(\005\022\"\n\032last_snapshot_"
   "include_term\030\004 \001(\005\022&\n\004logs\030\005 \003(\0132\030.raftR"
   "pcProctoc.LogEntry\022\023\n\013wal_segment\030\006 \001(\004\022"
-  "\024\n\014last_wal_seq\030\007 \001(\004\"\343\001\n\tWalRecord\0220\n\004t"
-  "ype\030\001 \001(\0162\".raftPersistProctoc.WalRecord"
-  ".Type\022\013\n\003seq\030\002 \001(\004\022\023\n\013first_index\030\003 \001(\005\022"
-  ")\n\007entries\030\004 \003(\0132\030.raftRpcProctoc.LogEnt"
-  "ry\022\014\n\004term\030\005 \001(\005\022\021\n\tvoted_for\030\006 \001(\005\"6\n\004T"
-  "ype\022\n\n\006APPEND\020\000\022\023\n\017TRUNCATE_APPEND\020\001\022\r\n\t"
-  "TERM_VOTE\020\002\"Z\n\002Op\022\021\n\toperation\030\001 \001(\t\022\013\n\003"
-  "key\030\002 \001(\t\022\r\n\005value\030\003 \001(\t\022\021\n\tclient_id\030\004 "
-  "\001(\t\022\022\n\nrequest_id\030\005 \001(\005\"\352\001\n\nKvSnapshot\0225"
-  "\n\007entries\030\001 \003(\0132$.raftPersistProctoc.KvS"
-  "napshot.Entry\022J\n\017last_request_id\030\002 \003(\01321"
-  ".raftPersistProctoc.KvSnapshot.LastReque"
-  "stIdEntry\032#\n\005Entry\022\013\n\003key\030\001 \001(\t\022\r\n\005value"
-  "\030\002 \001(\t\0324\n\022LastRequestIdEntry\022\013\n\003key\030\001 \001("
-  "\t\022\r\n\005value\030\002 \001(\005:\0028\001b\006proto3"
+  "\024\n\014last_wal_seq\030\007 \001(\004\022\016\n\006voters\030\010 \003(\005\"\377\001"
+  "\n\tWalRecord\0220\n\004type\030\001 \001(\0162\".raftPersistP"
+  "roctoc.WalRecord.Type\022\013\n\003seq\030\002 \001(\004\022\023\n\013fi"
+  "rst_index\030\003 \001(\005\022)\n\007entries\030\004 \003(\0132\030.raftR"
+  "pcProctoc.LogEntry\022\014\n\004term\030\005 \001(\005\022\021\n\tvote"
+  "d_for\030\006 \001(\005\022\016\n\006voters\030\007 \003(\005\"B\n\004Type\022\n\n\006A"
+  "PPEND\020\000\022\023\n\017TRUNCATE_APPEND\020\001\022\r\n\tTERM_VOT"
+  "E\020\002\022\n\n\006VOTERS\020\003\"Z\n\002Op\022\021\n\toperation\030\001 \001(\t"
+  "\022\013\n\003key\030\002 \001(\t\022\r\n\005value\030\003 \001(\t\022\021\n\tclient_i"
+  "d\030\004 \001(\t\022\022\n\nrequest_id\030\005 \001(\005\"\352\001\n\nKvSnapsh"
+  "ot\0225\n\007entries\030\001 \003(\0132$.raftPersistProctoc"
+  ".KvSnapshot.Entry\022J\n\017last_request_id\030\002 \003"
+  "(\01321.raftPersistProctoc.KvSnapshot.LastR"
+  "equestIdEntry\032#\n\005Entry\022\013\n\003key\030\001 \001(\t\022\r\n\005v"
+  "alue\030\002 \001(\t\0324\n\022LastRequestIdEntry\022\013\n\003key\030"
+  "\001 \001(\t\022\r\n\005value\030\002 \001(\005:\0028\001b\006proto3"
   ;
 static const ::PROTOBUF_NAMESPACE_ID::internal::DescriptorTable*const descriptor_table_persist_2eproto_deps[1] = {
   &::descriptor_table_raftRPC_2eproto,
@@ -246,7 +249,7 @@ static ::PROTOBUF_NAMESPACE_ID::internal::SCCInfoBase*const descriptor_table_per
 };
 static ::PROTOBUF_NAMESPACE_ID::internal::once_flag descriptor_table_persist_2eproto_once;
 const ::PROTOBUF_NAMESPACE_ID::internal::DescriptorTable descriptor_table_persist_2eproto = {
-  false, false, descriptor_table_protodef_persist_2eproto, "persist.proto", 828,
+  false, false, descriptor_table_protodef_persist_2eproto, "persist.proto", 872,
   &descriptor_table_persist_2eproto_once, descriptor_table_persist_2eproto_sccs, descriptor_table_persist_2eproto_deps, 6, 1,
   schemas, file_default_instances, TableStruct_persist_2eproto::offsets,
   file_level_metadata_persist_2eproto, 6, file_level_enum_descriptors_persist_2eproto, file_level_service_descriptors_persist_2eproto,
@@ -264,6 +267,7 @@ bool WalRecord_Type_IsValid(int value) {
     case 0:
     case 1:
     case 2:
+    case 3:
       return true;
     default:
       return false;
@@ -274,6 +278,7 @@ bool WalRecord_Type_IsValid(int value) {
 constexpr WalRecord_Type WalRecord::APPEND;
 constexpr WalRecord_Type WalRecord::TRUNCATE_APPEND;
 constexpr WalRecord_Type WalRecord::TERM_VOTE;
+constexpr WalRecord_Type WalRecord::VOTERS;
 constexpr WalRecord_Type WalRecord::Type_MIN;
 constexpr WalRecord_Type WalRecord::Type_MAX;
 constexpr int WalRecord::Type_ARRAYSIZE;
@@ -292,14 +297,16 @@ void RaftState::clear_logs() {
 }
 RaftState::RaftState(::PROTOBUF_NAMESPACE_ID::Arena* arena)
   : ::PROTOBUF_NAMESPACE_ID::Message(arena),
-  logs_(arena) {
+  logs_(arena),
+  voters_(arena) {
   SharedCtor();
   RegisterArenaDtor(arena);
   // @@protoc_insertion_point(arena_constructor:raftPersistProctoc.RaftState)
 }
 RaftState::RaftState(const RaftState& from)
   : ::PROTOBUF_NAMESPACE_ID::Message(),
-      logs_(from.logs_) {
+      logs_(from.logs_),
+      voters_(from.voters_) {
   _internal_metadata_.MergeFrom<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(from._internal_metadata_);
   ::memcpy(&current_term_, &from.current_term_,
     static_cast<size_t>(reinterpret_cast<char*>(&last_wal_seq_) -
@@ -346,6 +353,7 @@ void RaftState::Clear() {
   (void) cached_has_bits;
 
   logs_.Clear();
+  voters_.Clear();
   ::memset(&current_term_, 0, static_cast<size_t>(
       reinterpret_cast<char*>(&last_wal_seq_) -
       reinterpret_cast<char*>(&current_term_)) + sizeof(last_wal_seq_));
@@ -411,6 +419,16 @@ const char* RaftState::_InternalParse(const char* ptr, ::PROTOBUF_NAMESPACE_ID::
       case 7:
         if (PROTOBUF_PREDICT_TRUE(static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 56)) {
           last_wal_seq_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else goto handle_unusual;
+        continue;
+      // repeated int32 voters = 8;
+      case 8:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 66)) {
+          ptr = ::PROTOBUF_NAMESPACE_ID::internal::PackedInt32Parser(_internal_mutable_voters(), ptr, ctx);
+          CHK_(ptr);
+        } else if (static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 64) {
+          _internal_add_voters(::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr));
           CHK_(ptr);
         } else goto handle_unusual;
         continue;
@@ -486,6 +504,15 @@ failure:
     target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::WriteUInt64ToArray(7, this->_internal_last_wal_seq(), target);
   }
 
+  // repeated int32 voters = 8;
+  {
+    int byte_size = _voters_cached_byte_size_.load(std::memory_order_relaxed);
+    if (byte_size > 0) {
+      target = stream->WriteInt32Packed(
+          8, _internal_voters(), byte_size, target);
+    }
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormat::InternalSerializeUnknownFieldsToArray(
         _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
@@ -507,6 +534,21 @@ size_t RaftState::ByteSizeLong() const {
   for (const auto& msg : this->logs_) {
     total_size +=
       ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::MessageSize(msg);
+  }
+
+  // repeated int32 voters = 8;
+  {
+    size_t data_size = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::
+      Int32Size(this->voters_);
+    if (data_size > 0) {
+      total_size += 1 +
+        ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::Int32Size(
+            static_cast<::PROTOBUF_NAMESPACE_ID::int32>(data_size));
+    }
+    int cached_size = ::PROTOBUF_NAMESPACE_ID::internal::ToCachedSize(data_size);
+    _voters_cached_byte_size_.store(cached_size,
+                                    std::memory_order_relaxed);
+    total_size += data_size;
   }
 
   // int32 current_term = 1;
@@ -583,6 +625,7 @@ void RaftState::MergeFrom(const RaftState& from) {
   (void) cached_has_bits;
 
   logs_.MergeFrom(from.logs_);
+  voters_.MergeFrom(from.voters_);
   if (from.current_term() != 0) {
     _internal_set_current_term(from._internal_current_term());
   }
@@ -625,6 +668,7 @@ void RaftState::InternalSwap(RaftState* other) {
   using std::swap;
   _internal_metadata_.Swap<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(&other->_internal_metadata_);
   logs_.InternalSwap(&other->logs_);
+  voters_.InternalSwap(&other->voters_);
   ::PROTOBUF_NAMESPACE_ID::internal::memswap<
       PROTOBUF_FIELD_OFFSET(RaftState, last_wal_seq_)
       + sizeof(RaftState::last_wal_seq_)
@@ -651,14 +695,16 @@ void WalRecord::clear_entries() {
 }
 WalRecord::WalRecord(::PROTOBUF_NAMESPACE_ID::Arena* arena)
   : ::PROTOBUF_NAMESPACE_ID::Message(arena),
-  entries_(arena) {
+  entries_(arena),
+  voters_(arena) {
   SharedCtor();
   RegisterArenaDtor(arena);
   // @@protoc_insertion_point(arena_constructor:raftPersistProctoc.WalRecord)
 }
 WalRecord::WalRecord(const WalRecord& from)
   : ::PROTOBUF_NAMESPACE_ID::Message(),
-      entries_(from.entries_) {
+      entries_(from.entries_),
+      voters_(from.voters_) {
   _internal_metadata_.MergeFrom<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(from._internal_metadata_);
   ::memcpy(&seq_, &from.seq_,
     static_cast<size_t>(reinterpret_cast<char*>(&voted_for_) -
@@ -705,6 +751,7 @@ void WalRecord::Clear() {
   (void) cached_has_bits;
 
   entries_.Clear();
+  voters_.Clear();
   ::memset(&seq_, 0, static_cast<size_t>(
       reinterpret_cast<char*>(&voted_for_) -
       reinterpret_cast<char*>(&seq_)) + sizeof(voted_for_));
@@ -764,6 +811,16 @@ const char* WalRecord::_InternalParse(const char* ptr, ::PROTOBUF_NAMESPACE_ID::
       case 6:
         if (PROTOBUF_PREDICT_TRUE(static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 48)) {
           voted_for_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
+          CHK_(ptr);
+        } else goto handle_unusual;
+        continue;
+      // repeated int32 voters = 7;
+      case 7:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 58)) {
+          ptr = ::PROTOBUF_NAMESPACE_ID::internal::PackedInt32Parser(_internal_mutable_voters(), ptr, ctx);
+          CHK_(ptr);
+        } else if (static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 56) {
+          _internal_add_voters(::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr));
           CHK_(ptr);
         } else goto handle_unusual;
         continue;
@@ -834,6 +891,15 @@ failure:
     target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::WriteInt32ToArray(6, this->_internal_voted_for(), target);
   }
 
+  // repeated int32 voters = 7;
+  {
+    int byte_size = _voters_cached_byte_size_.load(std::memory_order_relaxed);
+    if (byte_size > 0) {
+      target = stream->WriteInt32Packed(
+          7, _internal_voters(), byte_size, target);
+    }
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormat::InternalSerializeUnknownFieldsToArray(
         _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
@@ -855,6 +921,21 @@ size_t WalRecord::ByteSizeLong() const {
   for (const auto& msg : this->entries_) {
     total_size +=
       ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::MessageSize(msg);
+  }
+
+  // repeated int32 voters = 7;
+  {
+    size_t data_size = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::
+      Int32Size(this->voters_);
+    if (data_size > 0) {
+      total_size += 1 +
+        ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::Int32Size(
+            static_cast<::PROTOBUF_NAMESPACE_ID::int32>(data_size));
+    }
+    int cached_size = ::PROTOBUF_NAMESPACE_ID::internal::ToCachedSize(data_size);
+    _voters_cached_byte_size_.store(cached_size,
+                                    std::memory_order_relaxed);
+    total_size += data_size;
   }
 
   // uint64 seq = 2;
@@ -923,6 +1004,7 @@ void WalRecord::MergeFrom(const WalRecord& from) {
   (void) cached_has_bits;
 
   entries_.MergeFrom(from.entries_);
+  voters_.MergeFrom(from.voters_);
   if (from.seq() != 0) {
     _internal_set_seq(from._internal_seq());
   }
@@ -962,6 +1044,7 @@ void WalRecord::InternalSwap(WalRecord* other) {
   using std::swap;
   _internal_metadata_.Swap<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(&other->_internal_metadata_);
   entries_.InternalSwap(&other->entries_);
+  voters_.InternalSwap(&other->voters_);
   ::PROTOBUF_NAMESPACE_ID::internal::memswap<
       PROTOBUF_FIELD_OFFSET(WalRecord, voted_for_)
       + sizeof(WalRecord::voted_for_)

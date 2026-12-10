@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <algorithm>  // isVoterLocked 里的 binary_search
 #include "ApplyMsg.h"
 #include "Persister.h"
 #include "boost/any.hpp"
@@ -45,6 +46,8 @@ struct RaftStateView {
   // 快照点之后每条日志的任期：logTerms[i] 是日志下标 snapshotIndex + i + 1 的任期
   std::vector<int> logTerms;
   int lastLogIndex() const { return snapshotIndex + static_cast<int>(logTerms.size()); }
+  // 成员表：有投票权的节点号，升序
+  std::vector<int> voters;
 };
 
 class Raft : public raftRpcProctoc::raftRpc {
@@ -130,11 +133,23 @@ class Raft : public raftRpcProctoc::raftRpc {
   // 由持久化写线程的回调推进（onWALDurable）
   int m_durableLogIndex = 0;
 
+  // ---- 成员变更（单节点增删：raft 论文 §9.3 的单步变更，和 etcd 的做法一样）----
+  // 成员表：有投票权的节点号，升序。多数派、谁的票算数、谁能参选都按它算。m_peers 仍然是全部已知的节点，
+  // leader 也给非成员复制日志：要加进来的节点先以非成员身份把日志追平，再被加进来。
+  // 变更本身是一条普通的日志条目（命令是 Op，Operation 为 AddServer / RemoveServer），提交并应用的时候
+  // 在 applyConfigChangeLocked 里生效。持久化：做 checkpoint 时写在 RaftState 里，每次生效再往 WAL 记一条 VOTERS
+  std::vector<int> m_voters;
+  // 最近提出的、还没提交的成员变更日志的下标（0 = 没有）。一次只能有一个在途：
+  // 两个变更同时进行，可能各自凑出一个多数派，两个多数派可以没有公共节点，单步变更的安全性就没了
+  int m_confChangePendingIndex = 0;
+
   // ---- 指标（kvmetrics，见 metrics.h）。init 里登记一次，之后都是无锁的原子更新 ----
   // 选举轮次的种类，进指标 raft_election_rounds_total 的 kind 标签
   enum ElectionKind { kPreVoteRound = 0, kVoteRound = 1, kElectionKindCount = 2 };
   // leader / candidate 退回 follower 的原因，进指标 raft_step_down_total 的 reason 标签
-  enum StepDownReason { kStepDownHigherTerm = 0, kStepDownLostQuorum = 1, kStepDownReasonCount = 2 };
+  enum StepDownReason { kStepDownHigherTerm = 0, kStepDownLostQuorum = 1, kStepDownRemoved = 2, kStepDownReasonCount = 3 };
+  // 成员变更的种类，进指标 raft_config_changes_total 的 kind 标签
+  enum ConfigChangeKind { kConfigAdd = 0, kConfigRemove = 1, kConfigKindCount = 2 };
   // 外发 RPC 的种类，进指标的 method 标签
   enum RpcKind { kRpcAppendEntries = 0, kRpcRequestVote = 1, kRpcInstallSnapshot = 2, kRpcKindCount = 3 };
   // 读请求走的那条路，进指标 raft_reads_total 的 path 标签
@@ -149,6 +164,7 @@ class Raft : public raftRpcProctoc::raftRpc {
     kvmetrics::Counter* reads[kReadPathCount]{};            // raft_reads_total{path="lease"|"readindex"}，下标是 ReadPath
     kvmetrics::Counter* readIndexUnconfirmed = nullptr;      // raft_read_index_unconfirmed_total（确认轮没凑到多数派）
     kvmetrics::Counter* persistWaitTimeouts = nullptr;       // raft_persist_wait_timeouts_total（等 WAL 落盘超时）
+    kvmetrics::Counter* configChanges[kConfigKindCount]{};   // raft_config_changes_total{kind="add"|"remove"}，生效的成员变更，下标是 ConfigChangeKind
     // 按种类和对方节点各一个，下标 = 种类 * 节点数 + 节点号（rpcMetricIndex）
     std::vector<kvmetrics::Counter*> rpcSent;     // raft_rpc_sent_total{method,peer}
     std::vector<kvmetrics::Counter*> rpcFailed;   // raft_rpc_failed_total{method,peer}（没收到应答：超时、连不上）
@@ -161,6 +177,8 @@ class Raft : public raftRpcProctoc::raftRpc {
     kvmetrics::Gauge* lastLogIndex = nullptr;    // raft_log_last_index
     kvmetrics::Gauge* durableLogIndex = nullptr;  // raft_log_durable_index
     kvmetrics::Gauge* snapshotIndex = nullptr;   // raft_snapshot_index
+    kvmetrics::Gauge* voters = nullptr;          // raft_voters（成员数）
+    kvmetrics::Gauge* isVoter = nullptr;         // raft_is_voter（自己是不是成员：被摘掉的节点不再参选、拉不到票）
   };
   RaftMetrics m_metrics;
   void registerMetrics();  // init 里调用一次，之后指针不再变
@@ -225,6 +243,9 @@ class Raft : public raftRpcProctoc::raftRpc {
                        uint64_t voteSeq);
   bool sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProctoc::AppendEntriesArgs> args,
                          std::shared_ptr<raftRpcProctoc::AppendEntriesReply> reply);
+  // 持锁调用：这一轮选举拿到了成员的多数派。isPreVote 是预投票轮（拿到多数派才进入正式选举）；
+  // roundTerm 是这一轮拉票时用的任期（预投票是 m_currentTerm + 1，正式选举是 m_currentTerm）
+  void onVoteMajorityLocked(bool isPreVote, int roundTerm);
 
   // rf.applyChan <- msg //不拿锁执行  可以单独创建一个线程执行，但是为了同意使用std:thread
   // ，避免使用pthread_create，因此专门写一个函数来执行
@@ -253,8 +274,22 @@ class Raft : public raftRpcProctoc::raftRpc {
                    ::raftRpcProctoc::RequestVoteReply *response, ::google::protobuf::Closure *done) override;
 
  public:
+  // initialVoters：初始成员表（升序的节点号），空表示 m_peers 里的全部节点。
+  // 节点有持久化状态时以恢复出来的成员表为准，这个参数不起作用
   void init(std::vector<std::shared_ptr<RaftRpcTransport>> peers, int me, std::shared_ptr<Persister> persister,
-            std::shared_ptr<LockQueue<ApplyMsg>> applyCh);
+            std::shared_ptr<LockQueue<ApplyMsg>> applyCh, const std::vector<int> &initialVoters = {});
+
+  // 当前成员表（升序的节点号）
+  std::vector<int> Voters();
+
+  // 提出一次成员变更（一次只改一个节点）。它是日志里的一条普通条目，提交并应用之后才生效；
+  // 调用方像等普通写请求那样等它应用（KvServer::PutAppend），生效之后 Voters() 就是新的成员表。
+  // change.Operation 是 kOpAddServer / kOpRemoveServer，change.Key 是节点号的十进制。
+  // 返回 false 表示没有提出来，原因在 why 里：retryable 为 true 表示过一会儿再试就行（现在不是 leader、
+  // 上一个变更还没提交完、要加的节点还没追平日志），否则是怎么重试都没用的（节点号不存在、去掉之后一个成员都不剩）。
+  // 返回 true 时 newLogIndex / newLogTerm 和 Start 一样。成员表已经是想要的状态时照样写一条日志：
+  // 这条日志提交下来，才说明提出它的节点确实还是 leader
+  bool ProposeConfigChange(const Op &change, int *newLogIndex, int *newLogTerm, std::string *why, bool *retryable);
 
   // 当前状态的只读快照（持锁读，不在热路径上用）。init 之前成员还没有定义，返回全零的空快照（isLeader = false）
   RaftStateView GetStateView();
@@ -320,6 +355,19 @@ class Raft : public raftRpcProctoc::raftRpc {
   //（返回那条 WAL 记录的序号；任期没变为 0）。之前是 leader / candidate 的话算一次退位，记一条事件日志和一个指标；
   // follower 之间换任期是每次选举的常态，不算。reason 只用于日志和指标
   uint64_t becomeFollowerLocked(int newTerm, StepDownReason reason);
+
+  // ---- 成员变更，持 m_mtx 调用 ----
+  bool isVoterLocked(int server) const {
+    return std::binary_search(m_voters.begin(), m_voters.end(), server);
+  }
+  // 一条日志命令是不是成员变更。不反序列化整个命令：Op 的第一个字段就是 operation（字段号 1，string），
+  // 线上格式是 0x0A + 长度 + 内容，先比这十来个字节
+  static bool isConfigCommand(const std::string &command);
+  // 持锁调用，且自己是 leader：把一条命令追加到日志末尾（先记 WAL），立刻向全部节点复制。返回这条日志的下标。
+  // Start 和 ProposeConfigChange 共用
+  int appendEntryLocked(Op command);
+  // 成员变更生效（这条日志已经提交）：改 m_voters、往 WAL 记一条、自己不再是成员的话退位
+  void applyConfigChangeLocked(const Op &change);
 };
 
 #endif  // RAFT_H

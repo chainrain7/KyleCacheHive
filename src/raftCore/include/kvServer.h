@@ -45,17 +45,18 @@ class KvServer : raftKVRpcProctoc::kvServerRpc {
 
   // ---- 指标（kvmetrics，见 metrics.h）：构造函数里登记一次，之后都是无锁的原子更新 ----
   // 客户端请求的种类，进指标 kv_requests_total 的 op 标签
-  enum RequestOp { kOpGet = 0, kOpPut = 1, kOpAppend = 2 };
+  enum RequestOp { kOpGet = 0, kOpPut = 1, kOpAppend = 2, kOpConfig = 3 };
   // 客户端请求的结果，进指标 kv_requests_total 的 result 标签
-  enum RequestResult { kResultOk = 0, kResultErrNoKey = 1, kResultErrWrongLeader = 2 };
-  static constexpr int kRequestOpCount = 3;
-  static constexpr int kRequestResultCount = 3;
+  enum RequestResult { kResultOk = 0, kResultErrNoKey = 1, kResultErrWrongLeader = 2, kResultErrConfig = 3 };
+  static constexpr int kRequestOpCount = 4;
+  static constexpr int kRequestResultCount = 4;
   struct KvMetrics {
     kvmetrics::Counter* requests[kRequestOpCount * kRequestResultCount]{};  // kv_requests_total{op,result}，下标见 requestIndex
     // kv_applied_total{op}：真正执行进状态机的命令。读不进日志，所以没有 get
     kvmetrics::Counter* appliedPuts = nullptr;    // {op="put"}
     kvmetrics::Counter* appliedAppends = nullptr;  // {op="append"}
     kvmetrics::Counter* appliedNoop = nullptr;     // {op="noop"}：leader 当选时追加的空命令
+    kvmetrics::Counter* appliedConfigs = nullptr;  // {op="config"}：成员变更（不碰状态机，raft 层在应用时已经让它生效）
     kvmetrics::Counter* duplicates = nullptr;        // kv_duplicate_commands_total：重复的写命令，没有执行
     kvmetrics::Histogram* consensusSeconds = nullptr;  // kv_consensus_seconds（写请求：从写进日志到状态机应用完）
     // 状态量表：输出指标快照的时候由 refreshStateMetrics 填上，热路径上不维护

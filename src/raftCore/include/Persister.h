@@ -31,6 +31,9 @@
 //   persist{me}.wal.{seg}    WAL 段：一串记录，每条 [4B 大端 body 长度][4B 大端 body 的 crc32][body = WalRecord]。
 //                            每做一次 checkpoint 换一段（seg 递增），新 checkpoint 落盘之后旧段被删除
 //
+// 成员表（有投票权的节点号，升序）：做 checkpoint 时存在 RaftState 里；每次成员变更生效时在 WAL 里记一条
+// VOTERS 记录。节点重启时得到的是最近一次生效的成员表（checkpoint 里的 + 后面的 VOTERS 记录）
+//
 // 写路径：raft 层修改状态时调用 AppendLog / SaveTermVote，这里只把记录放进队列就返回（持 raft 锁调用，不做 IO）。
 // 单独的写线程把队列里的记录成批追加到 WAL、按落盘策略 fsync，然后推进"已落盘序号"并唤醒等待者。
 // 需要"落盘之后才能应答"的调用方（投票、AppendEntries）在 raft 锁外面 WaitDurable(seq)。
@@ -107,6 +110,9 @@ class Persister {
   int64_t m_walBytes = 0;                // 当前 WAL 段已经落盘的字节数
   // 最近一次 checkpoint 里的状态机快照：恢复时从 checkpoint 文件读出来的，或者最近一次 SaveCheckpoint 传进来的
   std::shared_ptr<const std::string> m_snapshot;
+  // m_snapshot 所在快照点已经生效的成员表（升序）。和 m_snapshot 同时更新、同受 m_mutex 保护：
+  // leader 发快照时要把成员表随快照带过去（快照里的成员变更日志不会再被逐条应用）
+  std::vector<int> m_snapshotVoters;
   bool m_stopping = false;
   // 构造函数里 ParseFsyncPolicy() 赋值，之后不变
   FsyncMode m_fsyncMode = FsyncMode::kAlways;
@@ -123,8 +129,9 @@ class Persister {
 
   // 恢复出来的 raft 状态（checkpoint 加 WAL 回放的结果）。只在启动阶段（Raft::init）读一次
   const raftPersistProctoc::RaftState& RestoredRaftState() const { return m_restoredState; }
-  // 最近一次 checkpoint 里的状态机快照（KvServer 启动时恢复状态机、leader 给落后节点发快照时用）
-  std::shared_ptr<const std::string> ReadSnapshot();
+  // 最近一次 checkpoint 里的状态机快照（KvServer 启动时恢复状态机、leader 给落后节点发快照时用）。
+  // voters 非空时顺带带回这份快照所在的快照点已经生效的成员表
+  std::shared_ptr<const std::string> ReadSnapshot(std::vector<int>* voters = nullptr);
 
   // 持 raft 锁调用：日志从 firstIndex 起被改写。
   // truncate=false：接在末尾追加——firstIndex 必须等于最后一条日志的下标 + 1（entries 为空时什么都不做）。
@@ -135,6 +142,9 @@ class Persister {
   uint64_t AppendLog(int firstIndex, bool truncate, const std::vector<raftRpcProctoc::LogEntry>& entries);
   // 持 raft 锁调用：(currentTerm, votedFor) 变了。返回记录序号
   uint64_t SaveTermVote(int currentTerm, int votedFor);
+  // 持 raft 锁调用：成员变更生效了，voters 是变更之后的成员表（升序）。恢复的时候直接读出它，
+  // 不用等快照点之后的变更日志重新提交。异步执行，不用等。返回记录序号
+  uint64_t SaveVoters(const std::vector<int>& voters);
   // 持 raft 锁调用：做一个 checkpoint：把 state（此刻完整的 raft 状态）和状态机快照原子地写成新的 checkpoint
   // 文件，之后换到新的 WAL 段。异步执行，不用等：checkpoint 落盘之前崩溃，恢复出来的是做快照之前的状态，同样正确
   void SaveCheckpoint(const raftPersistProctoc::RaftState& state, std::string snapshot);

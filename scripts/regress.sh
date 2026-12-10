@@ -23,6 +23,9 @@
 #       KVRAFT_FSYNC=interval、never 下运行、kill -9 后重启数据都在）
 #   t13 可观测性（三个节点各写自己的日志文件：事件日志记下启动和当选 -> 给节点发 SIGUSR1 输出一份指标快照 ->
 #       写 10 个 key 之后再出一份，快照里的身份、任期、提交点、应用数和数据对得上 -> 节点输出里不再有协程库的调试打印）
+#   t14 成员变更（4 个节点，node3 以非成员身份启动 -> 加进成员表 -> kill 一个成员、再把它摘掉之后多数派要求变小 ->
+#       再挂一个节点、再挂 leader 都能照常写 -> 全集群重启，成员表从持久化状态恢复、宕机期间被摘掉的节点追平后
+#       知道自己已不是成员 -> 把它重新加回来）
 set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -95,7 +98,7 @@ WRITE_UNTIL_SNAPSHOT() {
 cp -f "$BIN/raftCoreRun" "$BIN/benchMain" "$BIN/kvRecoverTest" "$BIN/callerMain" "$BIN/provider" "$BIN/consumer" . 2>/dev/null
 cp -f "$BIN/kvBigValueTest" "$BIN/kvPartitionTest" "$BIN/kvCli" . 2>/dev/null
 
-ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13"
+ALL_CASES="t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14"
 # 用例名先校验：拼错的用例名（如 t99）以前会被 case 静默跳过，结尾照样打印 PASS
 for t in "$@"; do
   case " $ALL_CASES " in
@@ -483,6 +486,158 @@ t13)
   if [ "$FIBER" -ne 0 ]; then echo "!!! 节点的输出里还有协程库的调试打印"; fi
   echo "$(timeout 20 ./kvRecoverTest get -f test.conf | tail -1) assert_or_exit=$(grep -c '^Error' $WORK/fix_t13.log)"
   EXPECT_ALIVE
+  STOP_ALL
+  ;;
+t14)
+  echo "########## t14: 成员变更（4 个节点，node3 以非成员身份启动 -> 加进成员表 -> 摘掉一个宕机的节点后多数派要求变小 -> 全集群重启后成员表还在 -> 再把它加回来）"
+  # ---- 四节点版本的辅助函数：上面那套写死了节点号 0~2 和文件 persist0~2 ----
+  # 参数：日志文件。设置 KVRAFT_LEARNERS 的调用方自己带（KVRAFT_LEARNERS=3 START4 ...）
+  START4() { setsid ./raftCoreRun -n 4 -f test.conf > "$1" 2>&1 < /dev/null & }
+  # 参数：允许当选的节点号（逗号分隔）、日志里至少要有几条 "raft became leader"。就绪后 leader 在 LEADER 里。
+  # 不用 readstate.py --leader：全集群刚重启、选举还没发生的那一小段时间里，各节点文件里记的还是上一任投给谁，
+  # 会把旧 leader 认成现任（重启后换了 leader 的那次真出过）
+  WAIT_LEADER4() {
+    local i n line
+    LEADER=""
+    for i in $(seq 1 60); do
+      n=$(grep -c 'raft became leader: me=' "$LOG")
+      if [ "$n" -ge "$2" ]; then
+        line=$(grep 'raft became leader: me=' "$LOG" | tail -n 1)
+        LEADER=${line##*me=}
+        LEADER=${LEADER%% *}
+        case ",$1," in
+          *",$LEADER,"*) sleep 1; echo "选出 leader=node$LEADER（允许的节点：$1）"; return 0;;
+        esac
+        LEADER=""   # 当选的不在允许的节点里（比如是被摘掉的节点）：继续等
+      fi
+      sleep 0.5
+    done
+    echo "!!! 30 秒内没有选出符合条件的 leader（日志里一共 $n 条当选记录，最近的一条是 node${LEADER:-无}）"
+    LEADER=""
+    return 1
+  }
+  WON_COUNT() { grep -c 'raft became leader: me=' "$LOG"; }
+  CLI() { timeout 20 ./kvCli -f test.conf "$@"; }
+  # 第一个参数是说明，其余是 kvCli 的参数。输出放在 OUT 里，以 OK 开头才算成功
+  EXPECT_OK() {
+    local desc=$1
+    shift
+    OUT=$(CLI "$@")
+    echo "$desc：$OUT"
+    case "$OUT" in
+      OK*) return 0;;
+      *) echo "!!! $desc 没有成功（输出应当以 OK 开头；为空是 20 秒内没有返回）"; return 1;;
+    esac
+  }
+  # 等当前日志 LOG 里出现至少 $1 条匹配 $2 的行，最多等 10 秒
+  WAIT_LINES() {
+    local i n=0
+    for i in $(seq 1 100); do
+      n=$(grep -c -e "$2" "$LOG")
+      [ "$n" -ge "$1" ] && return 0
+      sleep 0.1
+    done
+    echo "!!! 10 秒内日志里只有 $n 条 '$2'（应有 $1 条）"
+    return 1
+  }
+  TERM_OF() { python3 "$SCRIPT_DIR/readstate.py" "persist$1.txt" | sed -n 's/.* | term=\([0-9-]*\) .*/\1/p'; }
+
+  FRESH
+  LOG=$WORK/fix_t14a.log
+  KVRAFT_LEARNERS=3 START4 "$LOG"
+  WAIT_LEADER4 0,1,2 1 || { STOP_ALL; continue; }
+  L=$LEADER
+  # 各节点的 pid 趁 4 个都还活着先取好：PID_OF 是按 pid 排序的位置数节点号的，死了节点之后位置就错了
+  PIDS=()
+  for n in 0 1 2 3; do PIDS[$n]=$(PID_OF "$n"); done
+  STARTED=$(grep -c 'raft node started: me=[0-9] .*voters=0,1,2 is_voter=' "$LOG")
+  LEARNER=$(grep -c 'raft node started: me=3 .*voters=0,1,2 is_voter=0' "$LOG")
+  echo "启动时成员表是 0,1,2 的节点=$STARTED（应为 4） 其中 node3 不是成员=$LEARNER（应为 1）"
+  if [ "$STARTED" -ne 4 ] || [ "$LEARNER" -ne 1 ]; then echo "!!! KVRAFT_LEARNERS 没有生效"; fi
+  EXPECT_OK "node3 还不是成员时写入" put base done || { STOP_ALL; continue; }
+  timeout 20 ./kvRecoverTest put -f test.conf > /dev/null
+  sleep 1   # 等 node3 追平
+  echo "node3 虽然不是成员，日志照样复制给它：$(python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt persist3.txt --same)"
+  python3 "$SCRIPT_DIR/readstate.py" persist0.txt persist1.txt persist2.txt persist3.txt --same | grep -q 'SAME(lastIdx)=True' || echo "!!! 四个节点的最后日志下标不一致"
+
+  OUT=$(CLI addserver 9); RC=$?
+  echo "加入不存在的节点 9：返回码=$RC（应为 1），输出：$OUT"
+  if [ "$RC" -ne 1 ]; then echo "!!! 加入不存在的节点号应当被拒绝（返回码 1）"; fi
+
+  EXPECT_OK "把 node3 加进成员表" addserver 3 || { STOP_ALL; continue; }
+  WAIT_LINES 4 "raft config changed: .*op=add server=3 voters=0,1,2,3" || { STOP_ALL; continue; }
+  EXPECT_OK "加进来之后写入" put afteradd done || { STOP_ALL; continue; }
+
+  # 摘掉一个成员（先 kill -9 它）：4 个成员摘掉一个之后剩 3 个
+  X=""
+  for n in 0 1 2 3; do
+    if [ "$n" != "$L" ]; then X=$n; break; fi
+  done
+  kill -9 "${PIDS[$X]}"
+  echo "--- kill -9 node$X（成员，不是 leader）"
+  sleep 1
+  EXPECT_OK "4 个成员挂着 1 个，照常写入" put afterkill done || { STOP_ALL; continue; }
+  EXPECT_OK "把宕机的 node$X 摘出成员表" removeserver "$X" || { STOP_ALL; continue; }
+  V3=${OUT#OK voters=}
+  WAIT_LINES 3 "raft config changed: .*op=remove server=$X voters=$V3" || { STOP_ALL; continue; }
+
+  # 再挂一个：现在 4 个节点里 2 个宕机。node$X 已经摘掉，多数派按 3 个成员算（要 2 个），活着的 leader 和另一个成员正好够。
+  # 摘除没有生效的话多数派还是要 3 个，下面的写入会卡到超时
+  Y=""
+  for n in 0 1 2 3; do
+    if [ "$n" != "$L" ] && [ "$n" != "$X" ]; then Y=$n; break; fi
+  done
+  kill -9 "${PIDS[$Y]}"
+  echo "--- 再 kill -9 node$Y：4 个节点里 2 个宕机（node$X 已摘掉），成员=$V3"
+  sleep 1
+  EXPECT_OK "摘掉宕机节点之后又挂一个，仍能写入" put afterremove done || { STOP_ALL; continue; }
+  GOT=0
+  for k in base afteradd afterkill afterremove; do
+    got=$(CLI get "$k")
+    if [ "$got" = "done" ]; then GOT=$((GOT + 1)); else echo "  $k 读到 '$got'，应为 'done'"; fi
+  done
+  echo "重启前读回：$GOT/4"
+  if [ "$GOT" -ne 4 ]; then echo "!!! 重启前有 key 读不回来"; fi
+
+  # 全集群重启（这次不带 KVRAFT_LEARNERS）：成员表从持久化状态里恢复。node$X 是宕机期间被摘掉的，
+  # 它恢复出来的成员表还是旧的（里面有自己），追平日志、应用了那条变更之后才知道自己已经不是成员
+  STOP_ALL
+  sleep 1
+  LOG=$WORK/fix_t14b.log
+  START4 "$LOG"
+  WAIT_LEADER4 "$V3" 1 || { STOP_ALL; continue; }
+  NEW=$LEADER
+  for n in 0 1 2 3; do PIDS[$n]=$(PID_OF "$n"); done
+  RESTORED=$(grep -c "raft node started: .*voters=$V3 is_voter=1" "$LOG")
+  echo "重启后成员表从持久化状态恢复的节点=$RESTORED（应为 3：$V3）"
+  if [ "$RESTORED" -ne 3 ]; then echo "!!! 重启后成员表没有恢复"; fi
+  WAIT_LINES 1 "raft config changed: me=$X .*op=remove server=$X voters=$V3" || { STOP_ALL; continue; }
+  WON=$(WON_COUNT)
+  sleep 3
+  echo "node$X 追平 3 秒后：当选次数=$(WON_COUNT)（追平时是 $WON，不应再变） term(node$X)=$(TERM_OF "$X") term(node$NEW)=$(TERM_OF "$NEW")"
+  if [ "$(WON_COUNT)" != "$WON" ]; then echo "!!! 被摘掉的节点重启后集群又选了一次 leader"; fi
+  if [ "$(TERM_OF "$X")" != "$(TERM_OF "$NEW")" ]; then echo "!!! 被摘掉的节点重启后任期和 leader 不一致（它可能自己发起过选举）"; fi
+
+  # 杀掉 leader：node$X 不是成员、不算数，剩下两个成员凑得出 3 个成员的多数派
+  kill -9 "${PIDS[$NEW]}"
+  echo "--- kill -9 leader node$NEW"
+  LIVECSV2=$(printf '%s\n' ${V3//,/ } | grep -v -x -e "$NEW" | tr '\n' ',' | sed 's/,$//')
+  WAIT_LEADER4 "$LIVECSV2" $((WON + 1)) || { STOP_ALL; continue; }
+  EXPECT_OK "leader 故障转移之后仍能写入" put afterfailover done || { STOP_ALL; continue; }
+
+  EXPECT_OK "把 node$X 重新加回来" addserver "$X" || { STOP_ALL; continue; }
+  WAIT_LINES 3 "raft config changed: .*op=add server=$X voters=0,1,2,3" || { STOP_ALL; continue; }
+  EXPECT_OK "加回来之后写入" put back done
+  GOT=0
+  for k in base afteradd afterkill afterremove afterfailover back; do
+    got=$(CLI get "$k")
+    if [ "$got" = "done" ]; then GOT=$((GOT + 1)); else echo "  $k 读到 '$got'，应为 'done'"; fi
+  done
+  echo "最后读回：$GOT/6 $(timeout 20 ./kvRecoverTest get -f test.conf | tail -1) assert_or_exit=$(grep -c '^Error' "$LOG")"
+  if [ "$GOT" -ne 6 ]; then echo "!!! 有 key 读不回来"; fi
+  PROCS=$(LIVE_PROCS)
+  echo "raftCoreRun_procs=$PROCS（应为 4：node$NEW 已被 kill -9，其余 3 个节点 + 父进程）"
+  if [ "$PROCS" -ne 4 ]; then echo "!!! 有节点崩溃了"; fi
   STOP_ALL
   ;;
 esac

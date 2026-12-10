@@ -1,4 +1,5 @@
 #include "raft.h"
+#include <cstdlib>
 #include <memory>
 #include "config.h"
 #include "rpcprovider.h"
@@ -217,7 +218,9 @@ void Raft::applierTicker() {
 void Raft::doElection() {
   std::lock_guard<std::mutex> g(m_mtx);
 
-  if (m_status != Leader) {
+  if (m_status != Leader && isVoterLocked(m_me)) {
+    // 不是成员的节点不参选：刚起起来、等着被加进来的节点，和已经被摘掉但进程还在跑的节点。
+    //（它要是拿着旧的成员表去拉票，别人也不会投给它：RequestVote1 里只投给成员）
     DPrintf("[       ticker-func-rf(%d)              ]  选举定时器到期且不是leader，先发起预投票 \n", m_me);
     // PreVote：先试探多数派，避免被分区/重启的节点用膨胀 term 扰动集群
     startElectionRound(true);
@@ -270,6 +273,11 @@ void Raft::startElectionRound(bool isPreVote) {
     std::thread t(&Raft::sendRequestVote, this, i, requestVoteArgs, requestVoteReply,
                   votedNum, voteSeq);  // 创建新线程并执行b函数，并传递参数
     t.detach();
+  }
+  if (m_voters.size() == 1 && m_voters[0] == m_me) {
+    // 成员表里只剩自己：没有别的节点可问，自己这一票就是多数派。
+    // 不处理这种情况的话它永远停在候选人上（当选的代码只写在收到投票应答的地方）
+    onVoteMajorityLocked(isPreVote, isPreVote ? m_currentTerm + 1 : m_currentTerm);
   }
 }
 
@@ -364,10 +372,19 @@ std::vector<ApplyMsg> Raft::getApplyLogs() {
     myAssert(m_logs[getSlicesIndexFromLogIndex(m_lastApplied)].logindex() == m_lastApplied,
              format("rf.logs[rf.getSlicesIndexFromLogIndex(rf.lastApplied)].LogIndex{%d} != rf.lastApplied{%d} ",
                     m_logs[getSlicesIndexFromLogIndex(m_lastApplied)].logindex(), m_lastApplied));
+    const std::string& command = m_logs[getSlicesIndexFromLogIndex(m_lastApplied)].command();
+    if (isConfigCommand(command)) {
+      // 成员变更到这里才生效：走到这里说明它已经被提交了（见 applyConfigChangeLocked）。
+      // 这条日志照样交给上层：等着它的那个管理请求靠这个被唤醒
+      Op change;
+      myAssert(change.parseFromString(command),
+               format("[func-getApplyLogs-rf{%d}] 成员变更日志（下标 {%d}）的命令解析不了", m_me, m_lastApplied));
+      applyConfigChangeLocked(change);
+    }
     ApplyMsg applyMsg;
     applyMsg.CommandValid = true;
     applyMsg.SnapshotValid = false;
-    applyMsg.Command = m_logs[getSlicesIndexFromLogIndex(m_lastApplied)].command();
+    applyMsg.Command = command;
     applyMsg.CommandIndex = m_lastApplied;
     applyMsgs.emplace_back(applyMsg);
     //        DPrintf("[	applyLog func-rf{%v}	] apply Log,logIndex:%v  ，logTerm：{%v},command：{%v}\n",
@@ -467,6 +484,13 @@ void Raft::InstallSnapshot(const raftRpcProctoc::InstallSnapshotRequest* args,
   m_lastSnapshotIncludeTerm = args->lastsnapshotincludeterm();
 
   reply->set_term(m_currentTerm);
+  // 快照点之前的成员变更不再逐条生效（那段日志被截掉了），成员表直接换成 leader 随快照带来的那一份。
+  // 快照不装进状态机时（快照点不高于自己的已应用水位）那些变更自己早就应用过了，现在的成员表本来就对，不动
+  if (installToStateMachine && args->voters_size() > 0) {
+    m_voters.assign(args->voters().begin(), args->voters().end());
+    KVLOG_INFO("raft config from snapshot: me=%d leader=%d snapshot_index=%d voters=%d", m_me, args->leaderid(),
+               args->lastsnapshotincludeindex(), args->voters_size());
+  }
   if (installToStateMachine) {
     ApplyMsg msg;
     msg.SnapshotValid = true;
@@ -554,7 +578,12 @@ void Raft::leaderSendSnapShot(int server) {
   args.set_term(m_currentTerm);
   args.set_lastsnapshotincludeindex(m_lastSnapshotIncludeIndex);
   args.set_lastsnapshotincludeterm(m_lastSnapshotIncludeTerm);
-  args.set_data(*m_persister->ReadSnapshot());
+  // 快照点时的成员表随快照一起发：快照里的日志（包括里面的成员变更）在对方不再逐条应用
+  std::vector<int> snapshotVoters;
+  args.set_data(*m_persister->ReadSnapshot(&snapshotVoters));
+  for (int voter : snapshotVoters) {
+    args.add_voters(voter);
+  }
   DPrintf("[func-leaderSendSnapShot-rf{%d}] 向节点{%d}发送快照 lastsnapshotincludeindex{%d} term{%d}", m_me, server,
           args.lastsnapshotincludeindex(), args.term());
 
@@ -602,7 +631,8 @@ void Raft::leaderUpdateCommitIndex() {
   int lowerBound = std::max(m_commitIndex, m_lastSnapshotIncludeIndex) + 1;
   for (int index = getLastLogIndex(); index >= lowerBound; index--) {
     int sum = 0;
-    for (int i = 0; i < m_peers.size(); i++) {
+    // 只数成员（m_voters）：刚被摘掉的节点即使还回 ack 也不再算数，刚加进来的节点从这一刻起要算
+    for (int i : m_voters) {
       // leader 自己的一票要等这条日志在本地落盘之后才算（m_durableLogIndex，由持久化写线程的回调推进，
       // 见 onWALDurable）：
       // follower 都是落盘之后才应答的，自己这一票的标准不能更松
@@ -610,7 +640,7 @@ void Raft::leaderUpdateCommitIndex() {
         sum += 1;
       }
     }
-    if (sum >= static_cast<int>(m_peers.size()) / 2 + 1 && getLogTermFromLogIndex(index) == m_currentTerm) {
+    if (sum >= static_cast<int>(m_voters.size()) / 2 + 1 && getLogTermFromLogIndex(index) == m_currentTerm) {
       m_commitIndex = index;
       m_commitCv.notify_all();  // 立即唤醒 applier，不等下一轮轮询
       break;
@@ -712,6 +742,9 @@ raftPersistProctoc::RaftState Raft::checkpointStateLocked() const {
   for (const raftRpcProctoc::LogEntry& entry : m_logs) {
     *state.add_logs() = entry;
   }
+  for (int voter : m_voters) {
+    state.add_voters(voter);
+  }
   return state;
 }
 
@@ -733,10 +766,12 @@ uint64_t Raft::becomeFollowerLocked(int newTerm, StepDownReason reason) {
   }
   m_status = Follower;
   if (wasLeading) {
-    // leader 丢掉多数派、或者 leader / candidate 从别的节点那里看到更高的任期：在日志里留一笔
+    // leader 丢掉多数派、leader / candidate 从别的节点那里看到更高的任期、leader 被摘出成员表：在日志里留一笔
+    static const char* kReasonNames[kStepDownReasonCount] = {"higher_term", "lost_quorum", "removed_from_config"};
+    myAssert(reason >= 0 && reason < kStepDownReasonCount, "becomeFollowerLocked: bad step-down reason");
     m_metrics.stepDowns[reason]->Inc();
-    KVLOG_INFO("raft step down: me=%d was=%s reason=%s term=%d new_term=%d", m_me, was,
-               reason == kStepDownHigherTerm ? "higher_term" : "lost_quorum", previousTerm, m_currentTerm);
+    KVLOG_INFO("raft step down: me=%d was=%s reason=%s term=%d new_term=%d", m_me, was, kReasonNames[reason],
+               previousTerm, m_currentTerm);
   }
   return seq;
 }
@@ -750,6 +785,11 @@ void Raft::registerMetrics() {
   m.electionsWon = kvmetrics::GetCounter("raft_elections_won_total");
   m.stepDowns[kStepDownHigherTerm] = kvmetrics::GetCounter("raft_step_down_total", {{"reason", "higher_term"}});
   m.stepDowns[kStepDownLostQuorum] = kvmetrics::GetCounter("raft_step_down_total", {{"reason", "lost_quorum"}});
+  m.stepDowns[kStepDownRemoved] = kvmetrics::GetCounter("raft_step_down_total", {{"reason", "removed_from_config"}});
+  m.configChanges[kConfigAdd] = kvmetrics::GetCounter("raft_config_changes_total", {{"kind", "add"}});
+  m.configChanges[kConfigRemove] = kvmetrics::GetCounter("raft_config_changes_total", {{"kind", "remove"}});
+  m.voters = kvmetrics::GetGauge("raft_voters");
+  m.isVoter = kvmetrics::GetGauge("raft_is_voter");
   m.logEntriesDiscarded = kvmetrics::GetCounter("raft_log_entries_discarded_total");
   m.snapshotInstalls = kvmetrics::GetCounter("raft_snapshot_installs_total");
   m.snapshotsCreated = kvmetrics::GetCounter("raft_snapshots_created_total");
@@ -794,6 +834,8 @@ void Raft::RefreshStateMetrics() {
   m_metrics.lastLogIndex->Set(getLastLogIndex());
   m_metrics.durableLogIndex->Set(m_durableLogIndex);
   m_metrics.snapshotIndex->Set(m_lastSnapshotIncludeIndex);
+  m_metrics.voters->Set(static_cast<int64_t>(m_voters.size()));
+  m_metrics.isVoter->Set(isVoterLocked(m_me) ? 1 : 0);
 }
 
 // 持久化写线程的回调（Persister::SetOnDurable）：WAL 里又有记录落盘了。
@@ -826,6 +868,17 @@ uint64_t Raft::RequestVote1(const raftRpcProctoc::RequestVoteArgs* args, raftRpc
   std::lock_guard<std::mutex> lg(m_mtx);
 
   // Your code here (2A, 2B).
+
+  // 只投给成员表里的节点：已经被摘掉的节点来拉票，谁也不会投给它（它自己那边也不参选，见 doElection）。
+  // 自己是不是成员不影响投票：自己刚被摘掉的那一小段时间里，别的节点可能还没应用那条变更、还按旧成员表来拉票，
+  // 这时候不投的话它们永远凑不够多数派（leader 把自己摘出去之后集群卡死，单测里真出过）。
+  // 单步变更新旧成员表的多数派一定有交集，所以投这一票不会选出两个 leader
+  if (!isVoterLocked(args->candidateid())) {
+    reply->set_term(m_currentTerm);
+    reply->set_votestate(Expire);
+    reply->set_votegranted(false);
+    return 0;
+  }
 
   // 最近 minRandomizedElectionTime 内收到过现任 leader 的 AE/快照：说明集群里有一个自己联系得上的 leader，
   // 这时谁来拉票都不给（预投票和正式投票都一样）。两个作用：
@@ -1065,66 +1118,86 @@ bool Raft::sendRequestVote(int server, std::shared_ptr<raftRpcProctoc::RequestVo
   if (!reply->votegranted()) {
     return true;
   }
+  if (!isVoterLocked(m_me) || !isVoterLocked(server)) {
+    return true;  // 这张票到的时候成员表已经变了（比如自己刚被摘掉）：不再计数
+  }
 
   *votedNum = *votedNum + 1;
-  if (*votedNum >= m_peers.size() / 2 + 1) {
+  // 过半线按成员表算
+  if (*votedNum >= static_cast<int>(m_voters.size()) / 2 + 1) {
     //变成leader
     *votedNum = 0;
-    if (m_status == Leader) {
-      //如果已经是leader了，那么是就是了，不会进行下一步处理了k
-      myAssert(false,
-               format("[func-sendRequestVote-rf{%d}]  term:{%d} 同一个term当两次领导，error", m_me, m_currentTerm));
-    }
-    if (args->isprevote()) {
-      // 预投票拿到多数派，且本轮预投票仍然有效（期间没有因为收到 leader 心跳/更高任期而作废），
-      // 才真正开始选举（term+1、投自己、落盘、重发正式投票）
-      if (m_status == Candidate && args->term() == m_currentTerm + 1) {
-        DPrintf("[func-sendRequestVote rf{%d}] pre-vote majority granted, start real election, term will bump from %d",
-                m_me, m_currentTerm);
-        startElectionRound(false);
-      }
-      return true;
-    }
-    //	第一次变成leader，初始化状态和nextIndex、matchIndex
-    m_status = Leader;
-    m_becameLeaderTime = nowSteady();
-    m_metrics.electionsWon->Inc();
-    KVLOG_INFO("raft became leader: me=%d term=%d last_log_index=%d peers=%d", m_me, m_currentTerm, getLastLogIndex(),
-               static_cast<int>(m_peers.size()));
-
-    DPrintf("[func-sendRequestVote rf{%d}] elect success  ,current term:{%d} ,lastLogIndex:{%d}\n", m_me, m_currentTerm,
-            getLastLogIndex());
-
-    int lastLogIndex = getLastLogIndex();
-    // 当选时本地的日志全部是落盘的：别的节点是在自己那张票落盘之后才投的票（见 sendRequestVote 开头），
-    // 那条记录排在本地全部日志记录之后。leader 统计提交点时自己的一票以 m_durableLogIndex 为准
-    m_durableLogIndex = lastLogIndex;
-    for (int i = 0; i < m_nextIndex.size(); i++) {
-      m_nextIndex[i] = lastLogIndex + 1;  //有效下标从1开始，因此要+1
-      m_matchIndex[i] = 0;                //每换一个领导都是从0开始，见fig2
-      m_aeInflight[i] = false;            // 新任期清理上一任期的在途状态
-      m_aePending[i] = false;
-      m_aeEpoch[i]++;  // 旧任期的在途 AE 返回后凭 epoch 比对自动失效
-      m_ackTerm[i] = -1;  // 新任期的租约从零开始：选举时的选票不算心跳确认，要等 follower 对本任期心跳的真实应答
-    }
-    {
-      // 当选后立即追加一条 no-op 空操作（etcd/TiKV 同款实践）：
-      // 新 leader 不能直接提交旧 term 的日志（论文 Fig8），必须当前 term 先提交一条，
-      // 才能间接提交历史日志。ReadIndex 化后纯读负载不再产生新日志，
-      // 没有这条 no-op 的话重启集群的历史日志将永远无法提交重放（恢复实测 0/10 丢数据的根因）。
-      // kvServer 侧 apply 到该条目时 Operation 为空，不会执行任何状态机操作
-      Op noOp{};  // 值初始化（RequestId=0），kvServer 侧 Operation 为空不执行任何操作
-      raftRpcProctoc::LogEntry noOpEntry;
-      noOpEntry.set_command(noOp.asString());
-      noOpEntry.set_logterm(m_currentTerm);
-      noOpEntry.set_logindex(getNewCommandIndex());
-      persistLogAppend(noOpEntry.logindex(), false, {noOpEntry});
-      m_logs.emplace_back(noOpEntry);
-    }
-    std::thread t(&Raft::doHeartBeat, this);  //马上向其他节点宣告自己就是leader
-    t.detach();
+    onVoteMajorityLocked(args->isprevote(), args->term());
   }
   return true;
+}
+
+// 持锁调用：这一轮选举拿到了成员的多数派
+void Raft::onVoteMajorityLocked(bool isPreVote, int roundTerm) {
+  if (m_status == Leader) {
+    //如果已经是leader了，那么是就是了，不会进行下一步处理了k
+    myAssert(false, format("[func-sendRequestVote-rf{%d}]  term:{%d} 同一个term当两次领导，error", m_me, m_currentTerm));
+  }
+  if (isPreVote) {
+    // 预投票拿到多数派，且本轮预投票仍然有效（期间没有因为收到 leader 心跳/更高任期而作废），
+    // 才真正开始选举（term+1、投自己、落盘、重发正式投票）
+    if (m_status == Candidate && roundTerm == m_currentTerm + 1) {
+      DPrintf("[func-sendRequestVote rf{%d}] pre-vote majority granted, start real election, term will bump from %d",
+              m_me, m_currentTerm);
+      startElectionRound(false);
+    }
+    return;
+  }
+  //	第一次变成leader，初始化状态和nextIndex、matchIndex
+  m_status = Leader;
+  m_becameLeaderTime = nowSteady();
+  m_metrics.electionsWon->Inc();
+  KVLOG_INFO("raft became leader: me=%d term=%d last_log_index=%d peers=%d voters=%d", m_me, m_currentTerm,
+             getLastLogIndex(), static_cast<int>(m_peers.size()), static_cast<int>(m_voters.size()));
+
+  DPrintf("[func-sendRequestVote rf{%d}] elect success  ,current term:{%d} ,lastLogIndex:{%d}\n", m_me, m_currentTerm,
+          getLastLogIndex());
+
+  int lastLogIndex = getLastLogIndex();
+  // 当选时本地的日志全部是落盘的：别的节点是在自己那张票落盘之后才投的票（见 sendRequestVote 开头），
+  // 那条记录排在本地全部日志记录之后。leader 统计提交点时自己的一票以 m_durableLogIndex 为准
+  m_durableLogIndex = lastLogIndex;
+  for (int i = 0; i < m_nextIndex.size(); i++) {
+    m_nextIndex[i] = lastLogIndex + 1;  //有效下标从1开始，因此要+1
+    m_matchIndex[i] = 0;                //每换一个领导都是从0开始，见fig2
+    m_aeInflight[i] = false;            // 新任期清理上一任期的在途状态
+    m_aePending[i] = false;
+    m_aeEpoch[i]++;  // 旧任期的在途 AE 返回后凭 epoch 比对自动失效
+    m_ackTerm[i] = -1;  // 新任期的租约从零开始：选举时的选票不算心跳确认，要等 follower 对本任期心跳的真实应答
+  }
+  {
+    // 日志里可能有一个还没提交的成员变更（上一个 leader 提出来之后就宕机了）。同一时间只允许一个在途，
+    // 它提交之前不能再提新的：记下它的下标，ProposeConfigChange 据此拒绝。它被别的日志覆盖也不要紧，
+    // 那个下标迟早会提交，之后就不拦了
+    m_confChangePendingIndex = 0;
+    for (const raftRpcProctoc::LogEntry& entry : m_logs) {
+      if (entry.logindex() > m_commitIndex && isConfigCommand(entry.command())) {
+        m_confChangePendingIndex = entry.logindex();
+        break;
+      }
+    }
+  }
+  {
+    // 当选后立即追加一条 no-op 空操作（etcd/TiKV 同款实践）：
+    // 新 leader 不能直接提交旧 term 的日志（论文 Fig8），必须当前 term 先提交一条，
+    // 才能间接提交历史日志。ReadIndex 化后纯读负载不再产生新日志，
+    // 没有这条 no-op 的话重启集群的历史日志将永远无法提交重放（恢复实测 0/10 丢数据的根因）。
+    // kvServer 侧 apply 到该条目时 Operation 为空，不会执行任何状态机操作
+    Op noOp{};  // 值初始化（RequestId=0），kvServer 侧 Operation 为空不执行任何操作
+    raftRpcProctoc::LogEntry noOpEntry;
+    noOpEntry.set_command(noOp.asString());
+    noOpEntry.set_logterm(m_currentTerm);
+    noOpEntry.set_logindex(getNewCommandIndex());
+    persistLogAppend(noOpEntry.logindex(), false, {noOpEntry});
+    m_logs.emplace_back(noOpEntry);
+  }
+  std::thread t(&Raft::doHeartBeat, this);  //马上向其他节点宣告自己就是leader
+  t.detach();
 }
 
 bool Raft::sendAppendEntries(int server, int epoch, std::shared_ptr<raftRpcProctoc::AppendEntriesArgs> args,
@@ -1266,8 +1339,8 @@ bool Raft::LeaseReadIndex(int* readIndex) {
   if (m_status != Leader) {
     return false;
   }
-  // 单节点集群自己就是多数派，没有心跳确认可言
-  if (m_peers.size() > 1 && !quorumAckedWithin(std::chrono::milliseconds(LeaderLeaseTimeoutMs), nowSteady())) {
+  // 成员表里只剩自己（或者和单节点集群一样只有自己能投票）时自己就是多数派，没有心跳确认可言
+  if (!quorumAckedWithin(std::chrono::milliseconds(LeaderLeaseTimeoutMs), nowSteady())) {
     return false;
   }
   m_metrics.reads[kReadLease]->Inc();
@@ -1275,14 +1348,16 @@ bool Raft::LeaseReadIndex(int* readIndex) {
   return true;
 }
 
+// 持锁调用
 bool Raft::quorumAckedWithin(std::chrono::milliseconds window, std::chrono::steady_clock::time_point now) {
-  if (m_peers.size() <= 1) {
+  if (m_voters.size() <= 1) {
     return true;  // 单节点集群自己就是多数派
   }
-  // 自己算一票：凑过半还需要 m_peers.size() / 2 个 follower（3 节点要 1 个，5 节点要 2 个）
-  const size_t need = m_peers.size() / 2;
+  // 自己算一票：凑过半还需要 m_voters.size() / 2 个别的成员（3 个成员要 1 个，5 个要 2 个）。
+  // 只数成员：非成员节点（还没加进来的、已经摘掉的）回了心跳也不算
+  const size_t need = m_voters.size() / 2;
   size_t acked = 0;
-  for (int i = 0; i < static_cast<int>(m_peers.size()); i++) {
+  for (int i : m_voters) {
     if (i == m_me || m_ackTerm[i] != m_currentTerm) {
       continue;  // 旧任期的确认不算数
     }
@@ -1320,6 +1395,8 @@ bool Raft::GetReadIndex(int* readIndex) {
 
   int term = 0;
   int commitIdx = 0;
+  // 多数派按这一刻的成员表算：确认只发给成员，过半线也是按它算的（等确认的这 100ms 里成员表可能再变）
+  std::vector<int> voters;
   {
     std::lock_guard<std::mutex> lg(m_mtx);
     if (m_status != Leader) {
@@ -1329,17 +1406,19 @@ bool Raft::GetReadIndex(int* readIndex) {
     }
     term = m_currentTerm;
     commitIdx = m_commitIndex;
+    voters = m_voters;
   }
-  if (m_peers.size() == 1) {
-    *readIndex = commitIdx;  // 单节点自己就是多数派
+  if (voters.size() <= 1) {
+    *readIndex = commitIdx;  // 成员表里只有自己：自己就是多数派
     return true;
   }
+  const int need = static_cast<int>(voters.size()) / 2 + 1;
 
-  for (int i = 0; i < static_cast<int>(m_peers.size()); i++) {
+  for (int i : voters) {
     if (i == m_me) {
       continue;
     }
-    std::thread confirmThread([this, i, term, ctx]() {
+    std::thread confirmThread([this, i, term, need, ctx]() {
       // 轻量心跳确认：只关心 follower 是否仍认可本 term 的 leader 身份（reply.term == term）。
       // follower 日志落后/冲突时回 success=false 但 term 已更新为我方 term，同样是有效 ack。
       // 注意：prevLogIndex 不能用 m_nextIndex[i]-1（getPrevLogInfo）——follower 落后于快照边界时
@@ -1380,7 +1459,7 @@ bool Raft::GetReadIndex(int* readIndex) {
       std::lock_guard<std::mutex> cl(ctx->m);
       if (!ctx->confirmed) {
         ctx->acks++;
-        if (ctx->acks >= static_cast<int>(m_peers.size()) / 2 + 1) {
+        if (ctx->acks >= need) {
           ctx->confirmed = true;
           ctx->cv.notify_all();
         }
@@ -1420,6 +1499,13 @@ void Raft::Start(Op command, int* newLogIndex, int* newLogTerm, bool* isLeader) 
     return;
   }
 
+  *newLogIndex = appendEntryLocked(command);
+  *newLogTerm = m_currentTerm;
+  *isLeader = true;
+}
+
+// 持锁调用，且自己是 leader：把一条命令追加到日志末尾，立刻向全部节点复制。返回这条日志的下标
+int Raft::appendEntryLocked(Op command) {
   raftRpcProctoc::LogEntry newLogEntry;
   newLogEntry.set_command(command.asString());
   newLogEntry.set_logterm(m_currentTerm);
@@ -1438,10 +1524,7 @@ void Raft::Start(Op command, int* newLogIndex, int* newLogTerm, bool* isLeader) 
   }
 
   DPrintf("[func-Start-rf{%d}]  lastLogIndex:%d\n", m_me, lastLogIndex);
-  // rf.timer.Reset(10) //接收到命令后马上给follower发送,改成这样不知为何会出现问题，待修正 todo
-  *newLogIndex = newLogEntry.logindex();
-  *newLogTerm = newLogEntry.logterm();
-  *isLeader = true;
+  return newLogEntry.logindex();
 }
 
 // Make
@@ -1468,6 +1551,7 @@ RaftStateView Raft::GetStateView() {
   view.durableLogIndex = m_durableLogIndex;
   view.snapshotIndex = m_lastSnapshotIncludeIndex;
   view.snapshotTerm = m_lastSnapshotIncludeTerm;
+  view.voters = m_voters;
   view.logTerms.reserve(m_logs.size());
   for (const raftRpcProctoc::LogEntry& entry : m_logs) {
     view.logTerms.push_back(entry.logterm());
@@ -1476,7 +1560,7 @@ RaftStateView Raft::GetStateView() {
 }
 
 void Raft::init(std::vector<std::shared_ptr<RaftRpcTransport>> peers, int me, std::shared_ptr<Persister> persister,
-                std::shared_ptr<LockQueue<ApplyMsg>> applyCh) {
+                std::shared_ptr<LockQueue<ApplyMsg>> applyCh, const std::vector<int> &initialVoters) {
   m_peers = peers;
   m_persister = persister;
   m_me = me;
@@ -1536,9 +1620,40 @@ void Raft::init(std::vector<std::shared_ptr<RaftRpcTransport>> peers, int me, st
   // 恢复出来的日志都是落盘了的
   m_durableLogIndex = getLastLogIndex();
 
-  KVLOG_INFO("raft node started: me=%d term=%d last_log_index=%d last_log_term=%d snapshot_index=%d voted_for=%d peers=%d",
+  // 成员表：持久化状态里带着的（最近一次生效的）优先，初始成员表只对全新节点起作用。
+  // 两种都没给（或者这份持久化状态是加成员变更之前留下的）：m_peers 里的全部节点
+  if (restored.voters_size() > 0) {
+    m_voters.assign(restored.voters().begin(), restored.voters().end());
+  } else if (!initialVoters.empty()) {
+    m_voters = initialVoters;
+  } else {
+    for (int i = 0; i < static_cast<int>(m_peers.size()); ++i) {
+      m_voters.push_back(i);
+    }
+  }
+  std::sort(m_voters.begin(), m_voters.end());
+  m_voters.erase(std::unique(m_voters.begin(), m_voters.end()), m_voters.end());
+  const size_t given = m_voters.size();
+  m_voters.erase(std::remove_if(m_voters.begin(), m_voters.end(),
+                                [this](int server) { return server < 0 || server >= static_cast<int>(m_peers.size()); }),
+                 m_voters.end());
+  if (m_voters.size() != given) {
+    KVLOG_WARN("raft node started with unknown server ids in the voter list: me=%d given=%zu kept=%zu", m_me, given,
+               m_voters.size());
+  }
+  if (m_voters.empty()) {
+    // 成员表一个都不剩（只可能是持久化状态坏了）：退回"全部节点都是成员"，否则这个节点既不参选也选不出别人
+    for (int i = 0; i < static_cast<int>(m_peers.size()); ++i) {
+      m_voters.push_back(i);
+    }
+    KVLOG_WARN("raft node started with an empty voter list, falling back to all peers: me=%d peers=%zu", m_me,
+               m_peers.size());
+  }
+
+  KVLOG_INFO("raft node started: me=%d term=%d last_log_index=%d last_log_term=%d snapshot_index=%d voted_for=%d peers=%d "
+             "voters=%s is_voter=%d",
              m_me, m_currentTerm, getLastLogIndex(), getLastLogTerm(), m_lastSnapshotIncludeIndex, m_votedFor,
-             static_cast<int>(m_peers.size()));
+             static_cast<int>(m_peers.size()), FormatVoters(m_voters).c_str(), isVoterLocked(m_me) ? 1 : 0);
   DPrintf("[Init&ReInit] Sever %d, term %d, lastSnapshotIncludeIndex {%d} , lastSnapshotIncludeTerm {%d}", m_me,
           m_currentTerm, m_lastSnapshotIncludeIndex, m_lastSnapshotIncludeTerm);
 
@@ -1612,4 +1727,100 @@ void Raft::Snapshot(int index, std::string snapshot) {
   m_metrics.snapshotsCreated->Inc();
   KVLOG_INFO("raft snapshot created: me=%d snapshot_index=%d snapshot_term=%d remaining_entries=%d", m_me, index,
              m_lastSnapshotIncludeTerm, static_cast<int>(m_logs.size()));
+}
+
+// =====================================================================
+// 成员变更
+// =====================================================================
+
+std::vector<int> Raft::Voters() {
+  std::lock_guard<std::mutex> lg(m_mtx);
+  return m_voters;
+}
+
+bool Raft::isConfigCommand(const std::string &command) {
+  // 只看前缀：后面还有别的字段（Key 里的节点号、ClientId 等）。
+  //（十六进制转义后面要接别的字符时得拆成两个字面量，否则 \x09A 会被当成一个转义）
+  static const std::string kAdd = std::string("\x0a\x09", 2) + kOpAddServer;
+  static const std::string kRemove = std::string("\x0a\x0c", 2) + kOpRemoveServer;
+  return command.compare(0, kAdd.size(), kAdd) == 0 || command.compare(0, kRemove.size(), kRemove) == 0;
+}
+
+// 持锁调用，change 所在的日志下标是 m_lastApplied（见 getApplyLogs）
+void Raft::applyConfigChangeLocked(const Op &change) {
+  const bool add = change.Operation == kOpAddServer;
+  myAssert(add || change.Operation == kOpRemoveServer,
+           format("[func-applyConfigChangeLocked-rf{%d}] 不是成员变更命令：%s", m_me, change.Operation.c_str()));
+  const int server = std::atoi(change.Key.c_str());
+  auto it = std::lower_bound(m_voters.begin(), m_voters.end(), server);
+  if (add) {
+    if (it == m_voters.end() || *it != server) {
+      m_voters.insert(it, server);
+    }
+  } else if (it != m_voters.end() && *it == server) {
+    m_voters.erase(it);
+  }
+  // 成员表记进 WAL（checkpoint 里的那一份要到下次做 checkpoint 才更新，这中间重启靠这条记录恢复）。
+  // 不动 m_lastPersistSeq：它表示的是"本地日志都记进去了"，这条记录不是日志
+  m_persister->SaveVoters(m_voters);
+  if (m_confChangePendingIndex == m_lastApplied) {
+    m_confChangePendingIndex = 0;
+  }
+  m_metrics.configChanges[add ? kConfigAdd : kConfigRemove]->Inc();
+  KVLOG_INFO("raft config changed: me=%d log_index=%d op=%s server=%d voters=%s", m_me, m_lastApplied, add ? "add" : "remove",
+             server, FormatVoters(m_voters).c_str());
+  if (m_status != Follower && !isVoterLocked(m_me)) {
+    // 自己被摘出成员表：不能再当 leader。新成员表里的多数派已经不包含自己，还按旧成员表提交日志就是脑裂。
+    // 退位之前先把最新的提交点发一轮：别的节点此刻多半已经存下这条日志、只是还不知道它提交了，
+    // 不知道就还按旧成员表算多数派。发出去它们就能直接应用这条变更，不用先经历一轮选举
+    //（这一轮丢了也不要紧：它们按旧成员表来拉票，自己这边照样投票）
+    for (int i = 0; i < static_cast<int>(m_peers.size()); ++i) {
+      replicateToPeer(i);
+    }
+    becomeFollowerLocked(m_currentTerm, kStepDownRemoved);
+  }
+}
+
+bool Raft::ProposeConfigChange(const Op &change, int *newLogIndex, int *newLogTerm, std::string *why,
+                               bool *retryable) {
+  std::lock_guard<std::mutex> lg(m_mtx);
+  *newLogIndex = -1;
+  *newLogTerm = -1;
+  *retryable = true;
+  const bool add = change.Operation == kOpAddServer;
+  myAssert(add || change.Operation == kOpRemoveServer,
+           format("[func-ProposeConfigChange-rf{%d}] 不是成员变更命令：%s", m_me, change.Operation.c_str()));
+  // 先看是不是 leader：follower 手里的成员表可能落后于集群，不能拿它回答"已经是这个状态了"
+  if (m_status != Leader) {
+    *why = "不是 leader";
+    return false;
+  }
+  const bool numeric = !change.Key.empty() && change.Key.find_first_not_of("0123456789") == std::string::npos;
+  const long value = numeric ? std::strtol(change.Key.c_str(), nullptr, 10) : -1;
+  const int server = value < static_cast<long>(m_peers.size()) ? static_cast<int>(value) : -1;
+  if (server < 0) {
+    // 换个节点重试也没用
+    *retryable = false;
+    *why = format("节点号不存在：%s（已有 0~%d）", change.Key.c_str(), static_cast<int>(m_peers.size()) - 1);
+    return false;
+  }
+  if (!add && m_voters.size() == 1 && isVoterLocked(server)) {
+    *retryable = false;
+    *why = "去掉它之后一个成员都不剩了";
+    return false;
+  }
+  if (m_confChangePendingIndex > m_commitIndex) {
+    *why = format("上一个成员变更（日志下标 %d）还没提交", m_confChangePendingIndex);
+    return false;
+  }
+  if (add && m_matchIndex[server] < m_commitIndex) {
+    // 要加进来的节点得先以非成员身份追平日志：加进来之后提交点就要按新的多数派算，它要是落后很多，集群会卡住
+    *why = format("节点 %d 还没追平日志（已复制到 %d，提交点 %d），稍后再试", server, m_matchIndex[server],
+                  m_commitIndex);
+    return false;
+  }
+  *newLogIndex = appendEntryLocked(change);
+  *newLogTerm = m_currentTerm;
+  m_confChangePendingIndex = *newLogIndex;
+  return true;
 }

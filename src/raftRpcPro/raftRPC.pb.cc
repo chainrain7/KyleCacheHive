@@ -205,6 +205,7 @@ const ::PROTOBUF_NAMESPACE_ID::uint32 TableStruct_raftRPC_2eproto::offsets[] PRO
   PROTOBUF_FIELD_OFFSET(::raftRpcProctoc::InstallSnapshotRequest, lastsnapshotincludeindex_),
   PROTOBUF_FIELD_OFFSET(::raftRpcProctoc::InstallSnapshotRequest, lastsnapshotincludeterm_),
   PROTOBUF_FIELD_OFFSET(::raftRpcProctoc::InstallSnapshotRequest, data_),
+  PROTOBUF_FIELD_OFFSET(::raftRpcProctoc::InstallSnapshotRequest, voters_),
   ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::raftRpcProctoc::InstallSnapshotResponse, _internal_metadata_),
   ~0u,  // no _extensions_
@@ -219,7 +220,7 @@ static const ::PROTOBUF_NAMESPACE_ID::internal::MigrationSchema schemas[] PROTOB
   { 28, -1, sizeof(::raftRpcProctoc::RequestVoteArgs)},
   { 38, -1, sizeof(::raftRpcProctoc::RequestVoteReply)},
   { 46, -1, sizeof(::raftRpcProctoc::InstallSnapshotRequest)},
-  { 56, -1, sizeof(::raftRpcProctoc::InstallSnapshotResponse)},
+  { 57, -1, sizeof(::raftRpcProctoc::InstallSnapshotResponse)},
 };
 
 static ::PROTOBUF_NAMESPACE_ID::Message const * const file_default_instances[] = {
@@ -246,19 +247,19 @@ const char descriptor_table_protodef_raftRPC_2eproto[] PROTOBUF_SECTION_VARIABLE
   "d\030\002 \001(\005\022\024\n\014LastLogIndex\030\003 \001(\005\022\023\n\013LastLog"
   "Term\030\004 \001(\005\022\021\n\tIsPreVote\030\005 \001(\010\"H\n\020Request"
   "VoteReply\022\014\n\004Term\030\001 \001(\005\022\023\n\013VoteGranted\030\002"
-  " \001(\010\022\021\n\tVoteState\030\003 \001(\005\"\211\001\n\026InstallSnaps"
+  " \001(\010\022\021\n\tVoteState\030\003 \001(\005\"\231\001\n\026InstallSnaps"
   "hotRequest\022\020\n\010LeaderId\030\001 \001(\005\022\014\n\004Term\030\002 \001"
   "(\005\022 \n\030LastSnapShotIncludeIndex\030\003 \001(\005\022\037\n\027"
   "LastSnapShotIncludeTerm\030\004 \001(\005\022\014\n\004Data\030\005 "
-  "\001(\014\"\'\n\027InstallSnapshotResponse\022\014\n\004Term\030\001"
-  " \001(\0052\227\002\n\007raftRpc\022V\n\rAppendEntries\022!.raft"
-  "RpcProctoc.AppendEntriesArgs\032\".raftRpcPr"
-  "octoc.AppendEntriesReply\022b\n\017InstallSnaps"
-  "hot\022&.raftRpcProctoc.InstallSnapshotRequ"
-  "est\032\'.raftRpcProctoc.InstallSnapshotResp"
-  "onse\022P\n\013RequestVote\022\037.raftRpcProctoc.Req"
-  "uestVoteArgs\032 .raftRpcProctoc.RequestVot"
-  "eReplyB\003\200\001\001b\006proto3"
+  "\001(\014\022\016\n\006Voters\030\006 \003(\005\"\'\n\027InstallSnapshotRe"
+  "sponse\022\014\n\004Term\030\001 \001(\0052\227\002\n\007raftRpc\022V\n\rAppe"
+  "ndEntries\022!.raftRpcProctoc.AppendEntries"
+  "Args\032\".raftRpcProctoc.AppendEntriesReply"
+  "\022b\n\017InstallSnapshot\022&.raftRpcProctoc.Ins"
+  "tallSnapshotRequest\032\'.raftRpcProctoc.Ins"
+  "tallSnapshotResponse\022P\n\013RequestVote\022\037.ra"
+  "ftRpcProctoc.RequestVoteArgs\032 .raftRpcPr"
+  "octoc.RequestVoteReplyB\003\200\001\001b\006proto3"
   ;
 static const ::PROTOBUF_NAMESPACE_ID::internal::DescriptorTable*const descriptor_table_raftRPC_2eproto_deps[1] = {
 };
@@ -273,7 +274,7 @@ static ::PROTOBUF_NAMESPACE_ID::internal::SCCInfoBase*const descriptor_table_raf
 };
 static ::PROTOBUF_NAMESPACE_ID::internal::once_flag descriptor_table_raftRPC_2eproto_once;
 const ::PROTOBUF_NAMESPACE_ID::internal::DescriptorTable descriptor_table_raftRPC_2eproto = {
-  false, false, descriptor_table_protodef_raftRPC_2eproto, "raftRPC.proto", 1019,
+  false, false, descriptor_table_protodef_raftRPC_2eproto, "raftRPC.proto", 1035,
   &descriptor_table_raftRPC_2eproto_once, descriptor_table_raftRPC_2eproto_sccs, descriptor_table_raftRPC_2eproto_deps, 7, 0,
   schemas, file_default_instances, TableStruct_raftRPC_2eproto::offsets,
   file_level_metadata_raftRPC_2eproto, 7, file_level_enum_descriptors_raftRPC_2eproto, file_level_service_descriptors_raftRPC_2eproto,
@@ -1715,13 +1716,15 @@ class InstallSnapshotRequest::_Internal {
 };
 
 InstallSnapshotRequest::InstallSnapshotRequest(::PROTOBUF_NAMESPACE_ID::Arena* arena)
-  : ::PROTOBUF_NAMESPACE_ID::Message(arena) {
+  : ::PROTOBUF_NAMESPACE_ID::Message(arena),
+  voters_(arena) {
   SharedCtor();
   RegisterArenaDtor(arena);
   // @@protoc_insertion_point(arena_constructor:raftRpcProctoc.InstallSnapshotRequest)
 }
 InstallSnapshotRequest::InstallSnapshotRequest(const InstallSnapshotRequest& from)
-  : ::PROTOBUF_NAMESPACE_ID::Message() {
+  : ::PROTOBUF_NAMESPACE_ID::Message(),
+      voters_(from.voters_) {
   _internal_metadata_.MergeFrom<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(from._internal_metadata_);
   data_.UnsafeSetDefault(&::PROTOBUF_NAMESPACE_ID::internal::GetEmptyStringAlreadyInited());
   if (!from._internal_data().empty()) {
@@ -1774,6 +1777,7 @@ void InstallSnapshotRequest::Clear() {
   // Prevent compiler warnings about cached_has_bits being unused
   (void) cached_has_bits;
 
+  voters_.Clear();
   data_.ClearToEmpty(&::PROTOBUF_NAMESPACE_ID::internal::GetEmptyStringAlreadyInited(), GetArena());
   ::memset(&leaderid_, 0, static_cast<size_t>(
       reinterpret_cast<char*>(&lastsnapshotincludeterm_) -
@@ -1822,6 +1826,16 @@ const char* InstallSnapshotRequest::_InternalParse(const char* ptr, ::PROTOBUF_N
         if (PROTOBUF_PREDICT_TRUE(static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 42)) {
           auto str = _internal_mutable_data();
           ptr = ::PROTOBUF_NAMESPACE_ID::internal::InlineGreedyStringParser(str, ptr, ctx);
+          CHK_(ptr);
+        } else goto handle_unusual;
+        continue;
+      // repeated int32 Voters = 6;
+      case 6:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 50)) {
+          ptr = ::PROTOBUF_NAMESPACE_ID::internal::PackedInt32Parser(_internal_mutable_voters(), ptr, ctx);
+          CHK_(ptr);
+        } else if (static_cast<::PROTOBUF_NAMESPACE_ID::uint8>(tag) == 48) {
+          _internal_add_voters(::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr));
           CHK_(ptr);
         } else goto handle_unusual;
         continue;
@@ -1883,6 +1897,15 @@ failure:
         5, this->_internal_data(), target);
   }
 
+  // repeated int32 Voters = 6;
+  {
+    int byte_size = _voters_cached_byte_size_.load(std::memory_order_relaxed);
+    if (byte_size > 0) {
+      target = stream->WriteInt32Packed(
+          6, _internal_voters(), byte_size, target);
+    }
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormat::InternalSerializeUnknownFieldsToArray(
         _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
@@ -1898,6 +1921,21 @@ size_t InstallSnapshotRequest::ByteSizeLong() const {
   ::PROTOBUF_NAMESPACE_ID::uint32 cached_has_bits = 0;
   // Prevent compiler warnings about cached_has_bits being unused
   (void) cached_has_bits;
+
+  // repeated int32 Voters = 6;
+  {
+    size_t data_size = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::
+      Int32Size(this->voters_);
+    if (data_size > 0) {
+      total_size += 1 +
+        ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::Int32Size(
+            static_cast<::PROTOBUF_NAMESPACE_ID::int32>(data_size));
+    }
+    int cached_size = ::PROTOBUF_NAMESPACE_ID::internal::ToCachedSize(data_size);
+    _voters_cached_byte_size_.store(cached_size,
+                                    std::memory_order_relaxed);
+    total_size += data_size;
+  }
 
   // bytes Data = 5;
   if (this->data().size() > 0) {
@@ -1965,6 +2003,7 @@ void InstallSnapshotRequest::MergeFrom(const InstallSnapshotRequest& from) {
   ::PROTOBUF_NAMESPACE_ID::uint32 cached_has_bits = 0;
   (void) cached_has_bits;
 
+  voters_.MergeFrom(from.voters_);
   if (from.data().size() > 0) {
     _internal_set_data(from._internal_data());
   }
@@ -2003,6 +2042,7 @@ bool InstallSnapshotRequest::IsInitialized() const {
 void InstallSnapshotRequest::InternalSwap(InstallSnapshotRequest* other) {
   using std::swap;
   _internal_metadata_.Swap<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(&other->_internal_metadata_);
+  voters_.InternalSwap(&other->voters_);
   data_.Swap(&other->data_, &::PROTOBUF_NAMESPACE_ID::internal::GetEmptyStringAlreadyInited(), GetArena());
   ::PROTOBUF_NAMESPACE_ID::internal::memswap<
       PROTOBUF_FIELD_OFFSET(InstallSnapshotRequest, lastsnapshotincludeterm_)

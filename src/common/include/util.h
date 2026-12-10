@@ -12,6 +12,7 @@
 #include <queue>
 #include <random>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 #include "config.h"
@@ -178,6 +179,29 @@ class Op {
 const std::string OK = "OK";
 const std::string ErrNoKey = "ErrNoKey";
 const std::string ErrWrongLeader = "ErrWrongLeader";
+// 成员变更被拒绝，而且重试也没用（节点号不存在、去掉之后一个成员都不剩）。PutAppendReply.Message 里是原因
+const std::string ErrConfig = "ErrConfig";
+
+///////////////////////////////////////////////成员变更
+
+// 成员变更命令（Op.Operation / PutAppendArgs.Op）：key 是节点号的十进制。走的是普通写请求的通道（PutAppend RPC），
+// 日志里是一条普通的条目，由 raft 层在它提交的时候生效（Raft::applyConfigChangeLocked），不进 KV 状态机
+constexpr const char *kOpAddServer = "AddServer";
+constexpr const char *kOpRemoveServer = "RemoveServer";
+
+inline bool IsConfigOp(const std::string &operation) { return operation == kOpAddServer || operation == kOpRemoveServer; }
+
+// 成员表的文本形式："0,1,2"（空表是空串）。日志、给客户端的应答都用这个形式
+inline std::string FormatVoters(const std::vector<int> &voters) {
+    std::string text;
+    for (int voter : voters) {
+        if (!text.empty()) {
+            text += ',';
+        }
+        text += std::to_string(voter);
+    }
+    return text;
+}
 
 ////////////////////////////////////获取可用端口
 

@@ -25,9 +25,9 @@ CHECKPOINT_MAGIC = b"KVCP"
 MAX_RECORD_BYTES = 1 << 30
 
 # RaftState / WalRecord 的字段号（src/raftRpcPro/persist.proto）
-RS_TERM, RS_VOTED_FOR, RS_SNAP_IDX, RS_SNAP_TERM, RS_LOGS, RS_SEGMENT, RS_LAST_SEQ = 1, 2, 3, 4, 5, 6, 7
-WR_TYPE, WR_SEQ, WR_FIRST_INDEX, WR_ENTRIES, WR_TERM, WR_VOTED_FOR = 1, 2, 3, 4, 5, 6
-TYPE_APPEND, TYPE_TRUNCATE_APPEND, TYPE_TERM_VOTE = 0, 1, 2
+RS_TERM, RS_VOTED_FOR, RS_SNAP_IDX, RS_SNAP_TERM, RS_LOGS, RS_SEGMENT, RS_LAST_SEQ, RS_VOTERS = 1, 2, 3, 4, 5, 6, 7, 8
+WR_TYPE, WR_SEQ, WR_FIRST_INDEX, WR_ENTRIES, WR_TERM, WR_VOTED_FOR, WR_VOTERS = 1, 2, 3, 4, 5, 6, 7
+TYPE_APPEND, TYPE_TRUNCATE_APPEND, TYPE_TERM_VOTE, TYPE_VOTERS = 0, 1, 2, 3
 
 
 def read_varint(buf, pos):
@@ -51,6 +51,21 @@ def as_int32(u):
     """protobuf 的 int32：负数按 64 位补码编码，取低 32 位再解释成有符号数"""
     u &= (1 << 32) - 1
     return u - (1 << 32) if u >= (1 << 31) else u
+
+
+def as_int32_list(values):
+    """repeated int32 字段的全部取值。proto3 里它默认是打包编码：整个字段是一个长度前缀的字节串，里面一串 varint
+    （decode 给出 bytes）；不打包的编码是每个元素一个 varint（decode 给出整数），两种都认"""
+    result = []
+    for value in values:
+        if not isinstance(value, bytes):
+            result.append(as_int32(value))
+            continue
+        pos = 0
+        while pos < len(value):
+            raw, pos = read_varint(value, pos)
+            result.append(as_int32(raw))
+    return result
 
 
 def decode(buf):
@@ -109,6 +124,9 @@ def apply_record(fields, state):
         if keep < 0:
             raise ValueError("TRUNCATE_APPEND 的 first_index 落在快照点之前")
         state["nlogs"] = keep + entries
+    elif kind == TYPE_VOTERS:
+        # 成员变更生效：整份替换成员表
+        state["voters"] = as_int32_list(fields.get(WR_VOTERS, []))
     else:
         raise ValueError("未知的记录类型 %d" % kind)
 
@@ -142,7 +160,10 @@ def replay(wal, first_seq, state):
 def parse(path):
     """解析一个节点（给出它的 persist{me}.txt 路径），返回状态字典"""
     base = path[:-len(".txt")]
-    state = {"term": 0, "votedFor": -1, "snapIdx": 0, "snapTerm": 0, "nlogs": 0}
+    node = path[len("persist"):-len(".txt")]  # 节点号的文本（路径是 .../persist{me}.txt）
+    state = {"term": 0, "votedFor": -1, "snapIdx": 0, "snapTerm": 0, "nlogs": 0, "node": node,
+             # 成员表（升序）。空列表 = 状态里没有成员表（加成员变更之前留下的文件），也就是全部节点都是成员
+             "voters": []}
     file_size = raftstate = snapshot = 0
     segment, next_seq = 0, 1
     try:
@@ -166,6 +187,7 @@ def parse(path):
         state["snapIdx"] = as_int32(first_int(fields, RS_SNAP_IDX))
         state["snapTerm"] = as_int32(first_int(fields, RS_SNAP_TERM))
         state["nlogs"] = len(fields.get(RS_LOGS, []))
+        state["voters"] = as_int32_list(fields.get(RS_VOTERS, []))
         segment = first_int(fields, RS_SEGMENT)
         next_seq = first_int(fields, RS_LAST_SEQ) + 1
         file_size, raftstate, snapshot = len(cp), n, body_end - 8 - n
@@ -204,6 +226,12 @@ if "--leader" in args:
     if not rows:
         print("LEADER=unknown")
         sys.exit(0)
+    # 已经被摘出成员表的节点不参与判定：它的文件里记着最新的成员表，自己不在里面就不算。
+    #（没有成员表的老文件、以及和多数派断了联系的节点照旧算，后者用 --live 排除）
+    rows = [r for r in rows if not r["voters"] or int(r["node"]) in r["voters"]]
+    if not rows:
+        print("LEADER=unknown")
+        sys.exit(0)
     need = len(rows) // 2 + 1
     tally = {}
     for r in rows:
@@ -224,6 +252,6 @@ elif "--same" in args:
     print("SAME(lastIdx)=%s lastIdx=%s   INFO(snapshot)=%s" % (len(lasts) == 1, lasts, snaps))
 else:
     for p, r in zip(paths, rows):
-        print("%-14s file=%-8d raftstate=%-8d snapshot=%-8d wal=%-8d | term=%s votedFor=%s snapIdx=%s snapTerm=%s nlogs=%s lastIdx=%s" % (
+        print("%-14s file=%-8d raftstate=%-8d snapshot=%-8d wal=%-8d | term=%s votedFor=%s snapIdx=%s snapTerm=%s nlogs=%s lastIdx=%s voters=%s" % (
             p, r["file"], r["raftstate"], r["snapshot"], r["wal"], r["term"], r["votedFor"], r["snapIdx"], r["snapTerm"],
-            r["nlogs"], r["lastIdx"]))
+            r["nlogs"], r["lastIdx"], ",".join(str(v) for v in r["voters"]) or "-"))

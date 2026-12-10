@@ -279,6 +279,39 @@ TEST_F(PersisterTest, RecordsAfterCheckpointContinueInTheNewSegment) {
   EXPECT_EQ(restored().last_wal_seq(), 1u);  // 做 checkpoint 时已经分配出去的最后一个序号
 }
 
+TEST_F(PersisterTest, VoterListComesFromTheCheckpointAndFromTheRecordsAfterIt) {
+  // 成员表存在两个地方：做 checkpoint 时整份存进 RaftState（voters），之后每次成员变更生效再记一条 VOTERS 记录
+  {
+    Open();
+    const uint64_t before = persister().SaveVoters({0, 1, 2});  // checkpoint 之前的变更：进了 checkpoint 就不用回放
+    EXPECT_TRUE(persister().WaitDurable(before, 5000));
+    RaftState checkpoint;
+    checkpoint.set_current_term(1);
+    checkpoint.set_voted_for(-1);
+    checkpoint.set_last_snapshot_include_index(1);
+    checkpoint.set_last_snapshot_include_term(1);
+    checkpoint.add_voters(0);
+    checkpoint.add_voters(1);
+    persister().SaveCheckpoint(checkpoint, "SNAP");
+    MarkerAfterCheckpoint(1, -1);
+    // 快照点时的成员表跟着快照走（leader 发快照时要带给对方），之后再有变更也不动它
+    std::vector<int> snapshotVoters;
+    EXPECT_EQ(*persister().ReadSnapshot(&snapshotVoters), "SNAP");
+    EXPECT_EQ(snapshotVoters, (std::vector<int>{0, 1}));
+    const uint64_t after = persister().SaveVoters({0});  // checkpoint 之后的变更：只在新段的 WAL 里
+    EXPECT_TRUE(persister().WaitDurable(after, 5000));
+    persister().ReadSnapshot(&snapshotVoters);
+    EXPECT_EQ(snapshotVoters, (std::vector<int>{0, 1}));
+    Close();
+  }
+
+  Open();
+  EXPECT_EQ(std::vector<int>(restored().voters().begin(), restored().voters().end()), (std::vector<int>{0}));  // 最近一次生效的
+  std::vector<int> snapshotVoters;
+  EXPECT_EQ(*persister().ReadSnapshot(&snapshotVoters), "SNAP");
+  EXPECT_EQ(snapshotVoters, (std::vector<int>{0, 1}));  // 快照点时的那一份
+}
+
 TEST_F(PersisterTest, EveryTornTailIsCutAtTheLastWholeRecord) {
   std::string raw;
   {

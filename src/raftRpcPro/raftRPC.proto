@@ -55,6 +55,9 @@ message InstallSnapshotRequest  {
 	int32 LastSnapShotIncludeIndex =3;
 	int32 LastSnapShotIncludeTerm  =4;
 	bytes Data                     =5;//快照信息，当然是用bytes来传递
+	// 快照点（LastSnapShotIncludeIndex）那一刻的成员表，升序。快照里的日志条目不再逐条应用，
+	// 其中的成员变更也就不会在应用的时候生效，成员表只能由 leader 随快照带过来
+	repeated int32 Voters          =6;
 }
 
 // InstallSnapshotResponse 只用返回Term，因为对于快照只要Term是符合的就是无条件接受的

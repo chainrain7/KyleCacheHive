@@ -6,6 +6,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <sstream>
 #include <unistd.h>
 
 #include "mprpcconfig.h"
@@ -50,6 +51,37 @@ std::vector<std::pair<std::string, short>> WaitForClusterConfig(const std::strin
 
 // 等待全部节点地址的超时时间
 constexpr int kStartupWaitMs = 30 * 1000;
+
+// 环境变量 KVRAFT_LEARNERS：以非成员身份启动的节点（逗号分隔的节点号）。它们只接收日志：不参选，
+// 别的节点拉票时也不数它们的票（它自己会应答投票请求，只是不算数）。等 AddServer 把自己加进来。
+// 只对没有任何持久化状态的全新节点起作用：节点带着持久化状态重启时，成员表以恢复出来的那一份为准。
+// 返回初始成员表（全部节点去掉这些节点）。没设这个变量时返回空表（= 全部节点都是成员）。
+// 写得不合法（不是数字、节点号不存在、把所有节点都列进去了）返回 false
+bool ParseInitialVoters(const char *text, int nodeNum, std::vector<int> *voters) {
+  voters->clear();
+  if (text == nullptr) {
+    return true;
+  }
+  std::vector<bool> learner(static_cast<size_t>(nodeNum), false);
+  std::stringstream input(text);
+  std::string item;
+  while (std::getline(input, item, ',')) {
+    if (item.empty() || item.find_first_not_of("0123456789") != std::string::npos) {
+      return false;
+    }
+    const int id = atoi(item.c_str());
+    if (id < 0 || id >= nodeNum) {
+      return false;
+    }
+    learner[static_cast<size_t>(id)] = true;
+  }
+  for (int i = 0; i < nodeNum; ++i) {
+    if (!learner[static_cast<size_t>(i)]) {
+      voters->push_back(i);
+    }
+  }
+  return !voters->empty();
+}
 
 }  // namespace
 
@@ -204,8 +236,11 @@ void KvServer::GetCommandFromRaft(ApplyMsg message) {
       ExecuteAppendOpOnKVDB(op);
     }
     //  kv.lastRequestId[op.ClientId] = op.RequestId  在Executexxx函数里面更新的
-    //  其余的是 leader 当选时追加的空命令（Operation 为空）：不执行任何操作，也要记一笔
-    if (op.Operation != "Put" && op.Operation != "Append") {
+    //  其余的不碰状态机：leader 当选时追加的空命令（Operation 为空），
+    //  和成员变更（raft 层在应用这条日志的时候已经让它生效了）
+    if (IsConfigOp(op.Operation)) {
+      m_metrics.appliedConfigs->Inc();
+    } else if (op.Operation != "Put" && op.Operation != "Append") {
       m_metrics.appliedNoop->Inc();
     }
   } else {
@@ -240,7 +275,10 @@ void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcP
   op.Value = args->value();
   op.ClientId = args->clientid();
   op.RequestId = args->requestid();
-  const RequestOp kind = op.Operation == "Put" ? RequestOp(kOpPut) : RequestOp(kOpAppend);
+  // 成员变更（AddServer / RemoveServer，key 是节点号）：和写请求走同一条共识流程，只是日志条目不进 KV 状态机
+  const bool isConfig = IsConfigOp(op.Operation);
+  const RequestOp kind = isConfig ? RequestOp(kOpConfig)
+                                  : op.Operation == "Put" ? RequestOp(kOpPut) : RequestOp(kOpAppend);
   int raftIndex = -1;
   int _ = -1;
   bool isleader = false;
@@ -251,7 +289,22 @@ void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcP
     return;
   }
   const auto start = std::chrono::steady_clock::now();
-  m_raftNode->Start(op, &raftIndex, &_, &isleader);
+  if (isConfig) {
+    std::string why;
+    bool retryable = true;
+    isleader = m_raftNode->ProposeConfigChange(op, &raftIndex, &_, &why, &retryable);
+    if (!isleader && !retryable) {
+      // 怎么重试都没用的（节点号不存在、去掉之后一个成员都不剩）：把原因告诉客户端，别让它再换着节点试
+      m_metrics.requests[requestIndex(kind, kResultErrConfig)]->Inc();
+      reply->set_err(ErrConfig);
+      reply->set_message(why);
+      KVLOG_WARN("config change rejected: me=%d op=%s server=%s reason=%s", m_me, op.Operation.c_str(), op.Key.c_str(),
+                 why.c_str());
+      return;
+    }
+  } else {
+    m_raftNode->Start(op, &raftIndex, &_, &isleader);
+  }
 
   if (!isleader) {
     m_metrics.requests[requestIndex(kind, kResultErrWrongLeader)]->Inc();
@@ -309,6 +362,12 @@ void KvServer::PutAppend(const raftKVRpcProctoc::PutAppendArgs *args, raftKVRpcP
       //可能发生leader的变更导致日志被覆盖，因此必须检查
       m_metrics.requests[requestIndex(kind, kResultOk)]->Inc();
       reply->set_err(OK);
+      if (isConfig) {
+        // 生效之后的成员表告诉客户端（"voters=0,1,2"）。leader 把自己摘掉的话到这里已经退位了，成员表照样是对的
+        reply->set_message("voters=" + FormatVoters(m_raftNode->Voters()));
+        KVLOG_INFO("config change applied: me=%d op=%s server=%s %s", m_me, op.Operation.c_str(), op.Key.c_str(),
+                   reply->message().c_str());
+      }
     } else {
       m_metrics.requests[requestIndex(kind, kResultErrWrongLeader)]->Inc();
       reply->set_err(ErrWrongLeader);
@@ -408,8 +467,8 @@ void KvServer::Get(google::protobuf::RpcController *controller, const ::raftKVRp
 }
 
 void KvServer::registerMetrics() {
-  static const char* kOpNames[kRequestOpCount] = {"get", "put", "append"};
-  static const char* kResultNames[kRequestResultCount] = {"ok", "err_no_key", "err_wrong_leader"};
+  static const char* kOpNames[kRequestOpCount] = {"get", "put", "append", "config"};
+  static const char* kResultNames[kRequestResultCount] = {"ok", "err_no_key", "err_wrong_leader", "err_config"};
   for (int op = 0; op < kRequestOpCount; ++op) {
     for (int result = 0; result < kRequestResultCount; ++result) {
       m_metrics.requests[requestIndex(static_cast<RequestOp>(op), static_cast<RequestResult>(result))] =
@@ -419,6 +478,7 @@ void KvServer::registerMetrics() {
   m_metrics.appliedPuts = kvmetrics::GetCounter("kv_applied_total", {{"op", "put"}});
   m_metrics.appliedAppends = kvmetrics::GetCounter("kv_applied_total", {{"op", "append"}});
   m_metrics.appliedNoop = kvmetrics::GetCounter("kv_applied_total", {{"op", "noop"}});
+  m_metrics.appliedConfigs = kvmetrics::GetCounter("kv_applied_total", {{"op", "config"}});
   m_metrics.duplicates = kvmetrics::GetCounter("kv_duplicate_commands_total");
   m_metrics.consensusSeconds = kvmetrics::GetLatencyHistogram("kv_consensus_seconds");
   m_metrics.appliedIndex = kvmetrics::GetGauge("kv_applied_index");
@@ -491,8 +551,18 @@ KvServer::KvServer(int me, int maxraftstate, std::string nodeInforFileName, shor
   // 持久化文件有问题（读不出来、checkpoint 丢了）时节点在这里终止进程（Persister::Fatal）。
   // 放在登记地址之后：别的节点要等全部节点的地址登记齐才开始，先登记再检查，坏节点退出后其余节点照常启动
   std::shared_ptr<Persister> persister = std::make_shared<Persister>(me);
+  // 初始成员表（环境变量 KVRAFT_LEARNERS，见 ParseInitialVoters）：只在节点没有任何持久化状态时起作用
+  std::vector<int> initialVoters;
+  if (!ParseInitialVoters(::getenv("KVRAFT_LEARNERS"), static_cast<int>(ipPortVt.size()), &initialVoters)) {
+    KVLOG_ERROR("kv server cannot start: KVRAFT_LEARNERS=\"%s\" is not a valid list of non-voting nodes (node ids are 0~%d)",
+                ::getenv("KVRAFT_LEARNERS"), static_cast<int>(ipPortVt.size()) - 1);
+    exit(EXIT_FAILURE);
+  }
+  if (!initialVoters.empty() && static_cast<int>(initialVoters.size()) < static_cast<int>(ipPortVt.size())) {
+    KVLOG_INFO("kv server: starting with %zu of %d nodes as voters (KVRAFT_LEARNERS)", initialVoters.size(), nodeNum);
+  }
   // 监听建立到 init() 完成之间到达的 raft RPC 由 Raft 的 handler 以"未就绪"应答，不依赖各节点启动顺序
-  m_raftNode->init(servers, m_me, persister, applyChan);
+  m_raftNode->init(servers, m_me, persister, applyChan, initialVoters);
   // kv的server直接与raft通信，但kv不直接与raft通信，所以需要把ApplyMsg的chan传递下去用于通信，两者的persist也是共用的
 
   //////////////////////////////////

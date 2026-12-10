@@ -25,7 +25,8 @@ void Call(Raft* target, void (Raft::*handler)(google::protobuf::RpcController*, 
 
 }  // namespace
 
-Cluster::Cluster(int nodes, const std::string& dir, bool connected) : connected_(static_cast<size_t>(nodes)) {
+Cluster::Cluster(int nodes, const std::string& dir, bool connected, const std::vector<int>& voters)
+    : connected_(static_cast<size_t>(nodes)) {
   for (int me = 0; me < nodes; ++me) {
     persisters.push_back(std::make_shared<Persister>(me, dir));
     applyChs.push_back(std::make_shared<LockQueue<ApplyMsg>>());
@@ -40,7 +41,7 @@ Cluster::Cluster(int nodes, const std::string& dir, bool connected) : connected_
       peers.push_back(to == me ? nullptr : std::make_shared<LocalTransport>(this, me, to));
     }
     rafts[static_cast<size_t>(me)]->init(std::move(peers), me, persisters[static_cast<size_t>(me)],
-                                          applyChs[static_cast<size_t>(me)]);
+                                          applyChs[static_cast<size_t>(me)], voters);
   }
 }
 
@@ -88,10 +89,10 @@ bool LocalTransport::RequestVote(raftRpcProctoc::RequestVoteArgs* args, raftRpcP
   return cluster_->DeliverRequestVote(from_, to_, args, response);
 }
 
-Cluster& StartCluster(int n, const std::string& dir, bool connected) {
+Cluster& StartCluster(int n, const std::string& dir, bool connected, const std::vector<int>& voters) {
   // 故意泄漏：见函数声明处的说明
   static auto* clusters = new std::vector<std::unique_ptr<Cluster>>();
-  clusters->push_back(std::make_unique<Cluster>(n, dir, connected));
+  clusters->push_back(std::make_unique<Cluster>(n, dir, connected, voters));
   return *clusters->back();
 }
 

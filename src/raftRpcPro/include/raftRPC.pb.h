@@ -1090,12 +1090,35 @@ class InstallSnapshotRequest PROTOBUF_FINAL :
   // accessors -------------------------------------------------------
 
   enum : int {
+    kVotersFieldNumber = 6,
     kDataFieldNumber = 5,
     kLeaderIdFieldNumber = 1,
     kTermFieldNumber = 2,
     kLastSnapShotIncludeIndexFieldNumber = 3,
     kLastSnapShotIncludeTermFieldNumber = 4,
   };
+  // repeated int32 Voters = 6;
+  int voters_size() const;
+  private:
+  int _internal_voters_size() const;
+  public:
+  void clear_voters();
+  private:
+  ::PROTOBUF_NAMESPACE_ID::int32 _internal_voters(int index) const;
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+      _internal_voters() const;
+  void _internal_add_voters(::PROTOBUF_NAMESPACE_ID::int32 value);
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+      _internal_mutable_voters();
+  public:
+  ::PROTOBUF_NAMESPACE_ID::int32 voters(int index) const;
+  void set_voters(int index, ::PROTOBUF_NAMESPACE_ID::int32 value);
+  void add_voters(::PROTOBUF_NAMESPACE_ID::int32 value);
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+      voters() const;
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+      mutable_voters();
+
   // bytes Data = 5;
   void clear_data();
   const std::string& data() const;
@@ -1164,6 +1187,8 @@ class InstallSnapshotRequest PROTOBUF_FINAL :
   template <typename T> friend class ::PROTOBUF_NAMESPACE_ID::Arena::InternalHelper;
   typedef void InternalArenaConstructable_;
   typedef void DestructorSkippable_;
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 > voters_;
+  mutable std::atomic<int> _voters_cached_byte_size_;
   ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr data_;
   ::PROTOBUF_NAMESPACE_ID::int32 leaderid_;
   ::PROTOBUF_NAMESPACE_ID::int32 term_;
@@ -2074,6 +2099,53 @@ inline void InstallSnapshotRequest::unsafe_arena_set_allocated_data(
   data_.UnsafeArenaSetAllocated(&::PROTOBUF_NAMESPACE_ID::internal::GetEmptyStringAlreadyInited(),
       data, GetArena());
   // @@protoc_insertion_point(field_unsafe_arena_set_allocated:raftRpcProctoc.InstallSnapshotRequest.Data)
+}
+
+// repeated int32 Voters = 6;
+inline int InstallSnapshotRequest::_internal_voters_size() const {
+  return voters_.size();
+}
+inline int InstallSnapshotRequest::voters_size() const {
+  return _internal_voters_size();
+}
+inline void InstallSnapshotRequest::clear_voters() {
+  voters_.Clear();
+}
+inline ::PROTOBUF_NAMESPACE_ID::int32 InstallSnapshotRequest::_internal_voters(int index) const {
+  return voters_.Get(index);
+}
+inline ::PROTOBUF_NAMESPACE_ID::int32 InstallSnapshotRequest::voters(int index) const {
+  // @@protoc_insertion_point(field_get:raftRpcProctoc.InstallSnapshotRequest.Voters)
+  return _internal_voters(index);
+}
+inline void InstallSnapshotRequest::set_voters(int index, ::PROTOBUF_NAMESPACE_ID::int32 value) {
+  voters_.Set(index, value);
+  // @@protoc_insertion_point(field_set:raftRpcProctoc.InstallSnapshotRequest.Voters)
+}
+inline void InstallSnapshotRequest::_internal_add_voters(::PROTOBUF_NAMESPACE_ID::int32 value) {
+  voters_.Add(value);
+}
+inline void InstallSnapshotRequest::add_voters(::PROTOBUF_NAMESPACE_ID::int32 value) {
+  _internal_add_voters(value);
+  // @@protoc_insertion_point(field_add:raftRpcProctoc.InstallSnapshotRequest.Voters)
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+InstallSnapshotRequest::_internal_voters() const {
+  return voters_;
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+InstallSnapshotRequest::voters() const {
+  // @@protoc_insertion_point(field_list:raftRpcProctoc.InstallSnapshotRequest.Voters)
+  return _internal_voters();
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+InstallSnapshotRequest::_internal_mutable_voters() {
+  return &voters_;
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+InstallSnapshotRequest::mutable_voters() {
+  // @@protoc_insertion_point(field_mutable_list:raftRpcProctoc.InstallSnapshotRequest.Voters)
+  return _internal_mutable_voters();
 }
 
 // -------------------------------------------------------------------

@@ -26,7 +26,7 @@ message PutAppendArgs  {
   bytes Key = 1;
   bytes  Value = 2 ;
   bytes  Op = 3;
-  // "Put" or "Append"
+  // "Put" or "Append"；"AddServer" / "RemoveServer" 是成员变更，这时 Key 是节点号（见 persist.proto 的 Op）
   // You'll have to add definitions here.
   // Field names must start with capital letters,
   // otherwise RPC will break.
@@ -36,6 +36,8 @@ message PutAppendArgs  {
 
 message PutAppendReply  {
   bytes Err = 1;
+  // 成员变更的应答里带说明：成功时是变更之后的成员表（"voters=0,1,2"），被拒绝时是原因。普通写请求里是空的
+  bytes Message = 2;
 }
 
 

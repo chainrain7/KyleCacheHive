@@ -93,12 +93,13 @@ enum WalRecord_Type : int {
   WalRecord_Type_APPEND = 0,
   WalRecord_Type_TRUNCATE_APPEND = 1,
   WalRecord_Type_TERM_VOTE = 2,
+  WalRecord_Type_VOTERS = 3,
   WalRecord_Type_WalRecord_Type_INT_MIN_SENTINEL_DO_NOT_USE_ = std::numeric_limits<::PROTOBUF_NAMESPACE_ID::int32>::min(),
   WalRecord_Type_WalRecord_Type_INT_MAX_SENTINEL_DO_NOT_USE_ = std::numeric_limits<::PROTOBUF_NAMESPACE_ID::int32>::max()
 };
 bool WalRecord_Type_IsValid(int value);
 constexpr WalRecord_Type WalRecord_Type_Type_MIN = WalRecord_Type_APPEND;
-constexpr WalRecord_Type WalRecord_Type_Type_MAX = WalRecord_Type_TERM_VOTE;
+constexpr WalRecord_Type WalRecord_Type_Type_MAX = WalRecord_Type_VOTERS;
 constexpr int WalRecord_Type_Type_ARRAYSIZE = WalRecord_Type_Type_MAX + 1;
 
 const ::PROTOBUF_NAMESPACE_ID::EnumDescriptor* WalRecord_Type_descriptor();
@@ -231,6 +232,7 @@ class RaftState PROTOBUF_FINAL :
 
   enum : int {
     kLogsFieldNumber = 5,
+    kVotersFieldNumber = 8,
     kCurrentTermFieldNumber = 1,
     kVotedForFieldNumber = 2,
     kLastSnapshotIncludeIndexFieldNumber = 3,
@@ -255,6 +257,28 @@ class RaftState PROTOBUF_FINAL :
   ::raftRpcProctoc::LogEntry* add_logs();
   const ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::raftRpcProctoc::LogEntry >&
       logs() const;
+
+  // repeated int32 voters = 8;
+  int voters_size() const;
+  private:
+  int _internal_voters_size() const;
+  public:
+  void clear_voters();
+  private:
+  ::PROTOBUF_NAMESPACE_ID::int32 _internal_voters(int index) const;
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+      _internal_voters() const;
+  void _internal_add_voters(::PROTOBUF_NAMESPACE_ID::int32 value);
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+      _internal_mutable_voters();
+  public:
+  ::PROTOBUF_NAMESPACE_ID::int32 voters(int index) const;
+  void set_voters(int index, ::PROTOBUF_NAMESPACE_ID::int32 value);
+  void add_voters(::PROTOBUF_NAMESPACE_ID::int32 value);
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+      voters() const;
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+      mutable_voters();
 
   // int32 current_term = 1;
   void clear_current_term();
@@ -318,6 +342,8 @@ class RaftState PROTOBUF_FINAL :
   typedef void InternalArenaConstructable_;
   typedef void DestructorSkippable_;
   ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::raftRpcProctoc::LogEntry > logs_;
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 > voters_;
+  mutable std::atomic<int> _voters_cached_byte_size_;
   ::PROTOBUF_NAMESPACE_ID::int32 current_term_;
   ::PROTOBUF_NAMESPACE_ID::int32 voted_for_;
   ::PROTOBUF_NAMESPACE_ID::int32 last_snapshot_include_index_;
@@ -446,6 +472,8 @@ class WalRecord PROTOBUF_FINAL :
     WalRecord_Type_TRUNCATE_APPEND;
   static constexpr Type TERM_VOTE =
     WalRecord_Type_TERM_VOTE;
+  static constexpr Type VOTERS =
+    WalRecord_Type_VOTERS;
   static inline bool Type_IsValid(int value) {
     return WalRecord_Type_IsValid(value);
   }
@@ -475,6 +503,7 @@ class WalRecord PROTOBUF_FINAL :
 
   enum : int {
     kEntriesFieldNumber = 4,
+    kVotersFieldNumber = 7,
     kSeqFieldNumber = 2,
     kTypeFieldNumber = 1,
     kFirstIndexFieldNumber = 3,
@@ -498,6 +527,28 @@ class WalRecord PROTOBUF_FINAL :
   ::raftRpcProctoc::LogEntry* add_entries();
   const ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::raftRpcProctoc::LogEntry >&
       entries() const;
+
+  // repeated int32 voters = 7;
+  int voters_size() const;
+  private:
+  int _internal_voters_size() const;
+  public:
+  void clear_voters();
+  private:
+  ::PROTOBUF_NAMESPACE_ID::int32 _internal_voters(int index) const;
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+      _internal_voters() const;
+  void _internal_add_voters(::PROTOBUF_NAMESPACE_ID::int32 value);
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+      _internal_mutable_voters();
+  public:
+  ::PROTOBUF_NAMESPACE_ID::int32 voters(int index) const;
+  void set_voters(int index, ::PROTOBUF_NAMESPACE_ID::int32 value);
+  void add_voters(::PROTOBUF_NAMESPACE_ID::int32 value);
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+      voters() const;
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+      mutable_voters();
 
   // uint64 seq = 2;
   void clear_seq();
@@ -552,6 +603,8 @@ class WalRecord PROTOBUF_FINAL :
   typedef void InternalArenaConstructable_;
   typedef void DestructorSkippable_;
   ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::raftRpcProctoc::LogEntry > entries_;
+  ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 > voters_;
+  mutable std::atomic<int> _voters_cached_byte_size_;
   ::PROTOBUF_NAMESPACE_ID::uint64 seq_;
   int type_;
   ::PROTOBUF_NAMESPACE_ID::int32 first_index_;
@@ -1356,6 +1409,53 @@ inline void RaftState::set_last_wal_seq(::PROTOBUF_NAMESPACE_ID::uint64 value) {
   // @@protoc_insertion_point(field_set:raftPersistProctoc.RaftState.last_wal_seq)
 }
 
+// repeated int32 voters = 8;
+inline int RaftState::_internal_voters_size() const {
+  return voters_.size();
+}
+inline int RaftState::voters_size() const {
+  return _internal_voters_size();
+}
+inline void RaftState::clear_voters() {
+  voters_.Clear();
+}
+inline ::PROTOBUF_NAMESPACE_ID::int32 RaftState::_internal_voters(int index) const {
+  return voters_.Get(index);
+}
+inline ::PROTOBUF_NAMESPACE_ID::int32 RaftState::voters(int index) const {
+  // @@protoc_insertion_point(field_get:raftPersistProctoc.RaftState.voters)
+  return _internal_voters(index);
+}
+inline void RaftState::set_voters(int index, ::PROTOBUF_NAMESPACE_ID::int32 value) {
+  voters_.Set(index, value);
+  // @@protoc_insertion_point(field_set:raftPersistProctoc.RaftState.voters)
+}
+inline void RaftState::_internal_add_voters(::PROTOBUF_NAMESPACE_ID::int32 value) {
+  voters_.Add(value);
+}
+inline void RaftState::add_voters(::PROTOBUF_NAMESPACE_ID::int32 value) {
+  _internal_add_voters(value);
+  // @@protoc_insertion_point(field_add:raftPersistProctoc.RaftState.voters)
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+RaftState::_internal_voters() const {
+  return voters_;
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+RaftState::voters() const {
+  // @@protoc_insertion_point(field_list:raftPersistProctoc.RaftState.voters)
+  return _internal_voters();
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+RaftState::_internal_mutable_voters() {
+  return &voters_;
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+RaftState::mutable_voters() {
+  // @@protoc_insertion_point(field_mutable_list:raftPersistProctoc.RaftState.voters)
+  return _internal_mutable_voters();
+}
+
 // -------------------------------------------------------------------
 
 // WalRecord
@@ -1494,6 +1594,53 @@ inline void WalRecord::_internal_set_voted_for(::PROTOBUF_NAMESPACE_ID::int32 va
 inline void WalRecord::set_voted_for(::PROTOBUF_NAMESPACE_ID::int32 value) {
   _internal_set_voted_for(value);
   // @@protoc_insertion_point(field_set:raftPersistProctoc.WalRecord.voted_for)
+}
+
+// repeated int32 voters = 7;
+inline int WalRecord::_internal_voters_size() const {
+  return voters_.size();
+}
+inline int WalRecord::voters_size() const {
+  return _internal_voters_size();
+}
+inline void WalRecord::clear_voters() {
+  voters_.Clear();
+}
+inline ::PROTOBUF_NAMESPACE_ID::int32 WalRecord::_internal_voters(int index) const {
+  return voters_.Get(index);
+}
+inline ::PROTOBUF_NAMESPACE_ID::int32 WalRecord::voters(int index) const {
+  // @@protoc_insertion_point(field_get:raftPersistProctoc.WalRecord.voters)
+  return _internal_voters(index);
+}
+inline void WalRecord::set_voters(int index, ::PROTOBUF_NAMESPACE_ID::int32 value) {
+  voters_.Set(index, value);
+  // @@protoc_insertion_point(field_set:raftPersistProctoc.WalRecord.voters)
+}
+inline void WalRecord::_internal_add_voters(::PROTOBUF_NAMESPACE_ID::int32 value) {
+  voters_.Add(value);
+}
+inline void WalRecord::add_voters(::PROTOBUF_NAMESPACE_ID::int32 value) {
+  _internal_add_voters(value);
+  // @@protoc_insertion_point(field_add:raftPersistProctoc.WalRecord.voters)
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+WalRecord::_internal_voters() const {
+  return voters_;
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >&
+WalRecord::voters() const {
+  // @@protoc_insertion_point(field_list:raftPersistProctoc.WalRecord.voters)
+  return _internal_voters();
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+WalRecord::_internal_mutable_voters() {
+  return &voters_;
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedField< ::PROTOBUF_NAMESPACE_ID::int32 >*
+WalRecord::mutable_voters() {
+  // @@protoc_insertion_point(field_mutable_list:raftPersistProctoc.WalRecord.voters)
+  return _internal_mutable_voters();
 }
 
 // -------------------------------------------------------------------

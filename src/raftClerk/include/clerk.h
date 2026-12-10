@@ -44,6 +44,13 @@ class Clerk {
   void Put(std::string key, std::string value);
   void Append(std::string key, std::string value);
 
+  // 成员变更：op 是 kOpAddServer / kOpRemoveServer（见 util.h），server 是节点号。和读写一样自己找 leader，
+  // 提不出来就换节点重试，直到成功或者过了 timeoutMs。
+  // 成功返回 true，voters 是生效之后的成员表（"voters=0,1,2"）；失败返回 false，error 是原因：
+  // 以 ErrConfig 开头的是重试也没用的（节点号不存在、去掉之后一个成员都不剩），其余是超时之前没有成功
+  //（调用的线程不能是 raft 的网络线程：PutAppend 在 leader 上要等共识）
+  bool Configure(const std::string &op, int server, std::string *voters, std::string *error, int timeoutMs = 15000);
+
  public:
   Clerk();
 };

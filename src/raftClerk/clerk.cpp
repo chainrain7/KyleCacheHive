@@ -73,6 +73,38 @@ void Clerk::PutAppend(std::string key, std::string value, std::string op) {
 void Clerk::Put(std::string key, std::string value) { PutAppend(key, value, "Put"); }
 
 void Clerk::Append(std::string key, std::string value) { PutAppend(key, value, "Append"); }
+
+bool Clerk::Configure(const std::string &op, int server, std::string *voters, std::string *error, int timeoutMs) {
+  m_requestId++;
+  const int requestId = m_requestId;
+  int idx = m_recentLeaderId;
+  const auto deadline = nowSteady() + std::chrono::milliseconds(timeoutMs);
+  while (nowSteady() < deadline) {
+    raftKVRpcProctoc::PutAppendArgs args;
+    args.set_key(std::to_string(server));
+    args.set_op(op);
+    args.set_clientid(m_clientId);
+    args.set_requestid(requestId);
+    raftKVRpcProctoc::PutAppendReply reply;
+    const bool ok = m_servers[idx]->PutAppend(&args, &reply);
+    if (ok && reply.err() == OK) {
+      m_recentLeaderId = idx;
+      *voters = reply.message();
+      return true;
+    }
+    if (ok && reply.err() != ErrWrongLeader) {
+      *error = reply.err() + ": " + reply.message();
+      return false;  // 怎么重试都没用，把原因带回去
+    }
+    // 没连上 / 超时 / 对方不是 leader / 现在提不出来（上一个变更还没提交完、要加的节点还没追平日志）：换一个节点再试
+    DPrintf("【Clerk::Configure】节点{%d}没有接受 %s %d（rpc 失败或不是 leader），换下一个节点重试", idx, op.c_str(),
+            server);
+    idx = (idx + 1) % m_servers.size();
+    sleepNMilliseconds(5);
+  }
+  *error = "timeout";
+  return false;
+}
 //初始化客户端
 void Clerk::Init(std::string configFileName) {
   //获取所有raft节点ip、port ，并进行连接

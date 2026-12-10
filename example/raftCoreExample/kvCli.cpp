@@ -3,7 +3,10 @@
 //   ./kvCli -f test.conf put <key> <value>      写入，成功打印 OK
 //   ./kvCli -f test.conf append <key> <value>   追加，成功打印 OK
 //   ./kvCli -f test.conf get <key>              读出 value 并打印；key 不存在打印空行
-// 参数不对退出码 2；读写没有成功（例如 20 秒内集群不可用，由脚本的 timeout 兜住）时退出码非 0
+//   ./kvCli -f test.conf addserver <id>         把节点加进成员表（它得已经以非成员身份启动），成功打印 OK voters=0,1,2
+//   ./kvCli -f test.conf removeserver <id>      把节点摘出成员表，成功打印 OK voters=...
+// 参数不对退出码 2；读写没有成功（例如 20 秒内集群不可用，由脚本的 timeout 兜住）时退出码非 0。
+// 成员变更 15 秒内没成功打印 REJECTED <原因>，退出码 1
 //
 
 #include <unistd.h>
@@ -13,10 +16,12 @@
 #include <string>
 
 #include "clerk.h"
+#include "util.h"
 
 namespace {
 int Usage(const char *argv0) {
-  std::printf("usage: %s [-f test.conf] put|append <key> <value> | get <key>\n", argv0);
+  std::printf("usage: %s [-f test.conf] put|append <key> <value> | get <key> | addserver|removeserver <node id>\n",
+              argv0);
   return 2;
 }
 }  // namespace
@@ -59,6 +64,23 @@ int main(int argc, char **argv) {
       clerk.Append(key, value);
     }
     std::printf("OK\n");
+    return 0;
+  }
+  if (command == "addserver" || command == "removeserver") {
+    if (rest != 2) {
+      return Usage(argv[0]);
+    }
+    if (key.empty() || key.find_first_not_of("0123456789") != std::string::npos) {
+      std::printf("REJECTED 节点号得是非负整数：%s\n", key.c_str());
+      return 2;
+    }
+    std::string voters;
+    std::string error;
+    if (!clerk.Configure(command == "addserver" ? kOpAddServer : kOpRemoveServer, atoi(key.c_str()), &voters, &error)) {
+      std::printf("REJECTED %s %s: %s\n", command.c_str(), key.c_str(), error.c_str());
+      return 1;
+    }
+    std::printf("OK %s\n", voters.c_str());
     return 0;
   }
   return Usage(argv[0]);
