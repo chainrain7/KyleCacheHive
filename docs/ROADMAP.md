@@ -101,7 +101,7 @@
 - 消毒器：AddressSanitizer 可用（94 个用例全过、零报告）；ThreadSanitizer 在这台机器的工具链上不可用，三个原因都做过对照实验（见 `tests/README.md`）。方案里说的"TSAN/ASAN 全面过一遍"只做到了 ASAN
 - 之后的增长：可观测性新增 31 个（`88ba470`），成员变更新增 6 个（`2d3494d`）。2026-12-10 是 7 个程序 131 个用例，约 23 秒全过；同一天在 ASAN 下 131 个全过、零报告
 - CTest：单元测试已登记；集群回归可以用 `KVRAFT_CTEST_REGRESS` 选配登记（默认关，它要独占机器）
-- CI：`.github/workflows/ci.yml` 是草稿（构建 + 单测、ASAN 单测、集群回归三个 job），**还没有在 GitHub 上实际运行过**
+- CI：`.github/workflows/ci.yml`（构建 + 单测、ASAN 单测、集群回归三个 job）已经在 GitHub 上跑通——2026-12-10 第一次跑只有 t8 失败（示例 consumer 把地址写死成 127.0.1.1），2026-12-11 `dddfb7d` 修完后 run 48700604084 三个 job 全绿，回归失败时现场归档成 `regress-logs` artifact
 
 ### 3. 可观测性【已完成 2026-12-09，提交 `88ba470`】
 - **异步分级日志**（`src/common/logger.*`）：DEBUG / INFO / WARN / ERROR。调用线程只格式化入队，写盘在后台线程，持 raft 锁的路径上打日志不再卡住节点（原来是同步 printf）。最低级别由 `KVRAFT_LOG_LEVEL` 决定，Release 构建不编 DEBUG 日志；`KVRAFT_LOG_FILE` 指定文件（路径里的 `%d` 换成节点号）。队列上限 65536 行，写盘跟不上时丢弃 DEBUG / INFO 并补一条 WARN，WARN / ERROR 不丢

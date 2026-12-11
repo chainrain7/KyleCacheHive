@@ -148,7 +148,7 @@ pkill -9 raftCoreRun && ./raftCoreRun -n 3 -f test.conf
 - 等共识的写请求在业务线程池里等待，同时等待的写请求数不超过线程池大小（默认 16，`KVRAFT_RPC_WORKERS` 可调）
 - 跳表为整表一把锁（`std::shared_mutex`，读共享、写独占；per-node 锁与 epoch 回收未做）
 - 成员变更只做了单节点增删，没有 joint consensus 和 leader 转移：摘掉 leader 之后要等一轮选举（约 0.3~0.5 秒）才有新 leader。节点列表在启动时由节点信息文件确定，往集群里加节点要让全部节点带着包含新节点的节点信息文件重启，不能在线扩容。重启后成员变更日志会被重新应用一次（结果是幂等的），日志里会多出几条 `raft config changed`
-- CI 只有一份没在 GitHub 上跑过的工作流草稿；指标只能通过日志里的快照看，没有 HTTP 暴露端点
+- CI 的三个 job（构建 + 单测、ASAN 单测、集群回归）已经在 GitHub 上跑通（2026-12-11 run 48700604084 全绿）；指标只能通过日志里的快照看，没有 HTTP 暴露端点
 - 持久化文件格式在 2026-12 换成了 checkpoint + WAL，旧格式的 `persist*.txt` 不能沿用（节点会拒绝启动，清掉再启动）
 - `KVRAFT_FSYNC=never` 只写页缓存不 fsync：进程崩溃不丢数据，机器掉电可能丢最后一段
 

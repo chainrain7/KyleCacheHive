@@ -121,4 +121,4 @@ ctest --test-dir build-asan -L unit --output-on-failure
 
 ## 持续集成
 
-见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。**那是一份草稿，还没有在 GitHub 上实际运行过**，详见文件开头的说明。
+见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。三个 job 已经在 GitHub 上跑通（2026-12-11 run 48700604084 全绿），详见文件开头的说明。

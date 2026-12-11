@@ -27,7 +27,7 @@ bash scripts/regress.sh t6 t4      # 只跑指定用例（拼错的用例名会�
 | t11 | 隔离一个 follower → 改写 5 个 key 并写到触发快照 → 愈合，让它靠安装快照追上 → 杀 leader 让它当选 → 读这 5 个 key | `[SNAP-INSTALL] PASS (5/5 keys 返回新值)`（快照安装是整体替换状态机，读不到隔离前的旧值） |
 | t12 | 持久化恢复：WAL 尾部写坏的三种情况各重启一次；删掉 checkpoint 再启动；`KVRAFT_FSYNC=interval=5` / `never` 下运行后 kill -9 重启 | 三个损坏轮次各 `SAME(lastIdx)=True` + `PASS (10/10)` + `截掉提示=1`；`raftCoreRun_procs=3` + `checkpoint_lost_refused=1`；两种落盘策略各 `PASS (10/10)` |
 | t13 | 可观测性：三个节点用 `KVRAFT_LOG_FILE` 各写自己的日志文件 → 给节点发 SIGUSR1 输出指标快照 → 写 10 个 key 之后再出一份（由 `obscheck.py` 核对） | 没发信号时 `snapshots_before_signal=0`；两份快照各 `[OBSERVE] PASS`：leader 身份只落在 `WAIT_READY` 认定的那个节点上，三个节点任期一致，写入后提交点都是 11（下标 1 是当选时的空命令）、应用了 10 个 put，leader 收到了 10 个 PutAppend；`fiber_debug_lines=0`（协程库的调试打印不再输出）；`PASS (10/10)` |
-| t14 | 成员变更（四节点）：node3 以非成员身份启动（`KVRAFT_LEARNERS=3`）→ `kvCli addserver 3` → kill -9 一个成员、`removeserver` 把它摘掉 → 再 kill -9 一个节点（4 个里 2 个宕机）→ 全集群重启 → kill -9 leader → `addserver` 把摘掉的节点加回来 | 启动时 4 个节点的成员表都是 `0,1,2`、node3 `is_voter=0`；node3 不是成员时日志照样复制给它（`SAME(lastIdx)=True`）；加入不存在的节点 9 返回码 1、输出里是 `ErrConfig`；每次变更返回 `OK voters=…`，活着的节点各记一条 `raft config changed`；摘掉宕机节点之后再挂一个仍能写入（摘除没生效的话多数派还是要 3 个，这一步会等到超时）；重启后 3 个成员的成员表从持久化状态恢复，被摘掉的节点追平之后任期和 leader 一致、集群没有再选过 leader；最后 `PASS (10/10)`、6 个 key 都读回、`raftCoreRun_procs=4` |
+| t14 | 成员变更（四节点）：node3 以非成员身份启动（`KVRAFT_LEARNERS=3`）→ `kvCli addserver 3` → kill -9 一个成员、`removeserver` 把它摘掉 → 再 kill -9 一个节点（4 个里 2 个宕机）→ 全集群重启 → kill -9 leader → `addserver` 把摘掉的节点加回来 | 启动时 4 个节点的成员表都是 `0,1,2`、node3 `is_voter=0`；node3 不是成员时日志照样复制给它（`SAME(lastIdx)=True`）；加入不存在的节点 9 返回码 1、输出里是 `ErrConfig`；每次变更返回 `OK voters=…`，活着的节点各记一条 `raft config changed`；摘掉宕机节点之后再挂一个仍能写入（摘除没生效的话多数派还是要 3 个，这一步会等到超时）；重启后 3 个成员的成员表从持久化状态恢复，被摘掉的节点追平之后任期和 leader 一致；追平后的 3 秒里要是又选了 leader，只有当选的是被摘掉的节点才算失败，其它成员自己重选只打一条 INFO（写清谁发起、谁当选、隔了多久）；最后 `PASS (10/10)`、6 个 key 都读回、`raftCoreRun_procs=4` |
 
 说明：
 
@@ -38,7 +38,7 @@ bash scripts/regress.sh t6 t4      # 只跑指定用例（拼错的用例名会�
 - 测试会 `pkill -9 raftCoreRun` 等进程名，不要和其它正在运行的同名程序混用。
 - `WAIT_READY` 判定 leader 的依据是「参与判定的节点持久化状态里 term 相同、且投给同一个节点」。指定了存活节点列表时，leader 必须在其中：刚被杀掉的 leader 的文件还停在「大家都投给它」的旧状态上。
   这个判据有一个盲区，t14 里真出过：**全集群刚重启、选举还没发生的那一小段时间**，各节点文件里记的还是上一任投给谁，会被认成「上一任还在当 leader」，重启后换了 leader 时就判断错了。t14 是唯一改看日志的用例（`WAIT_LEADER4`，等 `raft became leader` 出现）；t1~t13 没有改，因为它们只在全新启动之后靠这个判断挑要杀的 leader（那时文件里只有这一次选举的投票，不会认错），重启之后就绪后的操作都经 Clerk 自己找 leader，判断早了不影响结果。
-- t14 是唯一的四节点用例，节点号 0~3、进程数 5（4 个节点 + 父进程），用它自己的四节点辅助函数（`START4` / `WAIT_LEADER4` / `EXPECT_OK` / `WAIT_LINES`）。节点号到 pid 的对应关系要在还有 4 个节点都活着的时候取好：`PID_OF` 是按 pid 排序的位置数节点号的，死了节点之后位置就错了。
+- t14 是唯一的四节点用例，节点号 0~3、进程数 5（4 个节点 + 父进程），用它自己的四节点辅助函数（`START4` / `WAIT_LEADER4` / `EXPECT_OK` / `WAIT_LINES` / `LINE_MS`）。节点号到 pid 的对应关系要在还有 4 个节点都活着的时候取好：`PID_OF` 是按 pid 排序的位置数节点号的，死了节点之后位置就错了。
 - 成员变更怎么用：节点带着环境变量 `KVRAFT_LEARNERS=<节点号,…>` 启动，这些节点就是非成员；之后 `./kvCli -f test.conf addserver <节点号>` / `removeserver <节点号>`。怎么重试都没用的变更（节点号不存在、去掉之后一个成员都不剩）kvCli 打印 `REJECTED … ErrConfig: <原因>`、退出码 1；15 秒内没成功打印 `REJECTED … timeout`，同样退出码 1。
 
 ## bench.sh —— 性能测试
