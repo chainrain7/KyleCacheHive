@@ -237,9 +237,10 @@ t7)
   STOP_ALL
   ;;
 t8)
-  echo "########## t8: RPC 框架独立冒烟（provider 监听 127.0.1.1:7788，consumer 发 10 次请求，每次间隔 5s）"
+  echo "########## t8: RPC 框架独立冒烟（provider 监听本机地址并写进 rpc_test.conf，consumer 读它再连；10 次请求，每次间隔 5s）"
   pkill -x provider 2>/dev/null
   sleep 1
+  rm -f $WORK/rpc_test.conf   # provider 监听之后才写这个文件；留着上一轮的内容会让 consumer 连到旧地址
   setsid ./provider > $WORK/fix_t8_provider.log 2>&1 < /dev/null &
   sleep 1
   timeout 70 ./consumer > $WORK/fix_t8_consumer.log 2>&1

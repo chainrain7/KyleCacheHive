@@ -1,12 +1,12 @@
 # KyleCacheHive 的持续集成。
 #
-# 注意：这是一份照着本地验证过的命令写的草稿，还没有在 GitHub 上实际运行过（写于 2026-12-09）。
-# - "构建""单元测试""集群回归"这几个步骤里执行的命令（cmake、ctest -L unit、scripts/regress.sh）
-#   和本地（WSL2 Ubuntu 22.04）上验证过的完全一样。
-# - 没有验证过的是前面装依赖的步骤：apt 装包、从源码编译安装 muduo，在 GitHub 的运行机上是否顺利。
-#   第一次启用时请盯着跑一遍，有问题按报错调整。
+# 2026-12-10 第一次在 GitHub 上跑（run 48498164588）：装依赖、编译安装 muduo、构建、单元测试（含 ASAN）都通过；
+# 集群回归只有 t8 失败——示例 consumer 把地址写死成 127.0.1.1，而 provider 监听的是主机名解析出来的地址，
+# 运行机上两者不一致，10 次连接全被拒（consumer 照常退出，所以是 success=0/10 而不是超时）。
+# 现在 consumer 读 provider 监听之后写进 rpc_test.conf 的地址。
 # - 回归用例依赖真实的选举超时（300~500ms）。共享的运行机比本地慢，涉及时间的用例可能变慢；
 #   如果只是偶发失败，先在本地复现再判断是代码问题还是环境问题。
+# - 回归失败时，完整输出和各节点日志会上传成 regress-logs artifact（见 regression job 末尾），不登录也能下载。
 
 name: CI
 
@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装依赖（muduo 不在 apt 里，下一步从源码装）
         run: |
@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装依赖
         run: |
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装依赖
         run: |
@@ -101,3 +101,19 @@ jobs:
       # regress.sh 自己把 bin/ 拷到 ~/kvcachehive-regress 再跑，出现失败标记时以非零退出码结束
       - name: 集群回归
         run: bash scripts/regress.sh
+
+      # 回归的完整输出和各节点日志只在运行机上，网页和接口都要登录才看得到；打包上传后失败也能直接下载
+      - name: 打包回归现场
+        if: always()
+        run: |
+          mkdir -p ci-artifacts
+          cp -f "$HOME"/kvcachehive-regress/regress-output-*.log "$HOME"/kvcachehive-regress/fix_t*.log "$HOME"/kvcachehive-regress/t13-node*.log ci-artifacts/ 2>/dev/null || true
+          ls -1 ci-artifacts/ | head -40
+
+      - name: 上传回归现场
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: regress-logs
+          path: ci-artifacts/
+          if-no-files-found: ignore
