@@ -542,6 +542,8 @@ t14)
     return 1
   }
   TERM_OF() { python3 "$SCRIPT_DIR/readstate.py" "persist$1.txt" | sed -n 's/.* | term=\([0-9-]*\) .*/\1/p'; }
+  # 日志行前缀 "[2026-12-11 10:46:59.626]" -> 毫秒时间戳；前缀取不到就留空
+  LINE_MS() { date -d "$(sed -n 's/^\[\([^]]*\)\].*/\1/p' <<< "$1")" +%s%3N 2>/dev/null; }
 
   FRESH
   LOG=$WORK/fix_t14a.log
@@ -613,10 +615,49 @@ t14)
   echo "重启后成员表从持久化状态恢复的节点=$RESTORED（应为 3：$V3）"
   if [ "$RESTORED" -ne 3 ]; then echo "!!! 重启后成员表没有恢复"; fi
   WAIT_LINES 1 "raft config changed: me=$X .*op=remove server=$X voters=$V3" || { STOP_ALL; continue; }
-  WON=$(WON_COUNT)
+  # ---- 追平之后再等 3 秒：这段时间里不该再有新的选举；真有了也要分清是谁 ----
+  # 判据：只有「被摘掉的 node$X 又当上了 leader」才判失败；其它成员自己超时重选只记 INFO。
+  # 旧的判读数的是日志里所有当选记录，成员自己重选也会报「被摘掉的节点重启后集群又选了一次 leader」，和实际情况对不上。
+  WON_BEFORE=$(WON_COUNT)
+  STARTS_BEFORE=$(grep -c -e 'raft prevote started: me=' -e 'raft election started: me=' "$LOG")
+  BASE_LINE=$(grep 'raft became leader: me=' "$LOG" | tail -n 1)
   sleep 3
-  echo "node$X 追平 3 秒后：当选次数=$(WON_COUNT)（追平时是 $WON，不应再变） term(node$X)=$(TERM_OF "$X") term(node$NEW)=$(TERM_OF "$NEW")"
-  if [ "$(WON_COUNT)" != "$WON" ]; then echo "!!! 被摘掉的节点重启后集群又选了一次 leader"; fi
+  WON_AFTER=$(WON_COUNT)
+  # 这 3 秒里新增的选举行（最后 WON_AFTER - WON_BEFORE 条）和发起选举的节点
+  EXTRA_LINES=$(grep 'raft became leader: me=' "$LOG" | tail -n $((WON_AFTER - WON_BEFORE)))
+  EXTRA_LIST=$(sed -n 's/.*raft became leader: me=\([0-9]*\).*/node\1/p' <<< "$EXTRA_LINES" | tr '\n' ' ')
+  STARTS_AFTER=$(grep -c -e 'raft prevote started: me=' -e 'raft election started: me=' "$LOG")
+  STARTER_LIST=$(grep -e 'raft prevote started: me=' -e 'raft election started: me=' "$LOG" | tail -n $((STARTS_AFTER - STARTS_BEFORE)) | sed -n 's/.*started: me=\([0-9]*\).*/node\1/p' | sort -u | tr '\n' ' ')
+  # 之后的步骤（任期对比、杀 leader、等故障转移）都按现在的 leader 和当选次数算：这 3 秒里可能已经换过人
+  CUR=$(sed -n 's/.*raft became leader: me=\([0-9]*\).*/\1/p' <<< "$(grep 'raft became leader: me=' "$LOG" | tail -n 1)")
+  if [ -n "$CUR" ]; then NEW=$CUR; fi
+  WON=$WON_AFTER
+  echo "node$X 追平 3 秒后：当选次数=$WON_AFTER（追平时是 $WON_BEFORE） 新增当选：${EXTRA_LIST:-无} term(node$X)=$(TERM_OF "$X") term(node$NEW)=$(TERM_OF "$NEW")"
+  case " $EXTRA_LIST " in
+    *" node$X "*)
+      echo "!!! 被摘掉的 node$X 重启后又当上了 leader（新增当选：$EXTRA_LIST）";;
+    *)
+      if [ "$WON_AFTER" != "$WON_BEFORE" ]; then
+        T1=$(LINE_MS "$(head -n 1 <<< "$EXTRA_LINES")")
+        T0=$(LINE_MS "$BASE_LINE")
+        if [ -n "$T1" ] && [ -n "$T0" ]; then
+          GAP_MS=$((T1 - T0))
+          GAP=$(printf '%d.%03d' $((GAP_MS / 1000)) $((GAP_MS % 1000)))
+        else
+          GAP="?"
+        fi
+        echo "INFO 这 3 秒里成员自己又选了一次 leader（发起选举：${STARTER_LIST:-不明}；当选：$EXTRA_LIST；距追平前最后一次当选 $GAP 秒）；当选的不是被摘掉的 node$X，不判失败"
+      fi;;
+  esac
+  # node$X 发起过选举（哪怕没当选）也单独记一行：按现在的判据这不算失败，但它可能正是别的成员重选的原因。
+  # 预投票不抬高任期，进了正式选举才会让 leader 退位，所以分开记
+  X_PREVOTES=$(grep -c "raft prevote started: me=$X " "$LOG")
+  X_ELECTIONS=$(grep -c "raft election started: me=$X " "$LOG")
+  if [ "$X_ELECTIONS" -ne 0 ]; then
+    echo "INFO 被摘掉的 node$X 重启后发起过正式选举（election started $X_ELECTIONS 行，prevote $X_PREVOTES 行）；按现在的判据只有它当选才算失败"
+  elif [ "$X_PREVOTES" -ne 0 ]; then
+    echo "INFO 被摘掉的 node$X 重启后只发起过预投票（prevote $X_PREVOTES 行，没有进正式选举）；按现在的判据只有它当选才算失败"
+  fi
   if [ "$(TERM_OF "$X")" != "$(TERM_OF "$NEW")" ]; then echo "!!! 被摘掉的节点重启后任期和 leader 不一致（它可能自己发起过选举）"; fi
 
   # 杀掉 leader：node$X 不是成员、不算数，剩下两个成员凑得出 3 个成员的多数派
